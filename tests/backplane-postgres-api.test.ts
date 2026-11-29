@@ -112,7 +112,7 @@ describeDocker("OARS API (Postgres store + backplane queue)", () => {
       expect(job).toBeTruthy();
       const result = await context.actionService.executeApprovedAction(actionBody.actionId, job!.requestId);
       expect(result.state).toBe("executed");
-      await backplane!.complete(job!.id, "worker_test");
+      expect(await backplane!.complete(job!)).toBe(true);
 
       const actionRead = await app.inject({
         method: "GET",

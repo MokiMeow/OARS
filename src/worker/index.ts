@@ -1,6 +1,6 @@
 import { createPlatformContext } from "../core/services/platform-context.js";
 import { createId } from "../lib/id.js";
-import { retryDelaySecondsFromEnv } from "../core/backplane/execution-backplane.js";
+import { retryDelaySecondsFromEnv, type ExecutionJobRecord } from "../core/backplane/execution-backplane.js";
 
 function parseIntWithMin(value: string | undefined, fallback: number, min: number): number {
   if (!value) return fallback;
@@ -30,24 +30,58 @@ const backplane = requireBackplane(context.executionBackplane);
 
 let isShuttingDown = false;
 
-async function gracefulShutdown(signal: string) {
+function requestShutdown(signal: string): void {
   if (isShuttingDown) {
     return;
   }
   isShuttingDown = true;
-  console.log(`\n${signal} received. Worker shutting down gracefully...`);
-  try {
-    await backplane.close?.();
-    await context.store.close?.();
-    console.log("Worker closed. Goodbye.");
-  } catch (error) {
-    console.error("Error during shutdown:", error);
-    process.exitCode = 1;
-  }
+  console.log(`\n${signal} received. Worker will finish its claimed jobs before closing.`);
 }
 
-process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
-process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+process.on("SIGTERM", () => requestShutdown("SIGTERM"));
+process.on("SIGINT", () => requestShutdown("SIGINT"));
+
+async function processBatch(jobs: ExecutionJobRecord[]): Promise<void> {
+  const active = new Map(jobs.map((job) => [job.id, job]));
+  let renewal: Promise<void> | undefined;
+  const timer = setInterval(() => {
+    if (renewal) return;
+    renewal = Promise.all([...active.values()].map(async (job) => {
+      try {
+        if (!await backplane.renew(job)) active.delete(job.id);
+      } catch (error) {
+        console.error("Worker lease renewal error:", error);
+      }
+    })).then(() => undefined).finally(() => { renewal = undefined; });
+  }, Math.max(100, Math.floor(backplane.leaseDurationMs / 3)));
+
+  try {
+    for (const job of jobs) {
+      try {
+        if (!active.has(job.id) || !await backplane.renew(job)) {
+          console.warn(`Skipping job ${job.id}: ownership of its lease was lost.`);
+          continue;
+        }
+        let failure: string | undefined;
+        try {
+          const result = await context.actionService.executeApprovedAction(job.actionId, job.requestId);
+          if (result.state !== "executed") failure = result.error ?? `Action ended in state: ${result.state}`;
+        } catch (error) {
+          failure = error instanceof Error ? error.message : "Unknown worker error.";
+        }
+        const recorded = failure === undefined
+          ? await backplane.complete(job)
+          : Boolean(await backplane.fail(job, failure, retryDelaySeconds));
+        if (!recorded) console.warn(`Outcome for job ${job.id} was rejected after its lease expired.`);
+      } finally {
+        active.delete(job.id);
+      }
+    }
+  } finally {
+    clearInterval(timer);
+    await renewal;
+  }
+}
 
 async function runLoop() {
   console.log(`OARS worker ${workerId} started (poll=${pollIntervalMs}ms, claimLimit=${claimLimit}).`);
@@ -60,24 +94,7 @@ async function runLoop() {
         continue;
       }
 
-      for (const job of jobs) {
-        try {
-          const result = await context.actionService.executeApprovedAction(job.actionId, job.requestId);
-          if (result.state === "executed") {
-            await backplane.complete(job.id, workerId);
-          } else {
-            await backplane.fail(
-              job.id,
-              workerId,
-              result.error ?? `Action ended in state: ${result.state}`,
-              retryDelaySeconds
-            );
-          }
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "Unknown worker error.";
-          await backplane.fail(job.id, workerId, message, retryDelaySeconds);
-        }
-      }
+      await processBatch(jobs);
     } catch (error) {
       console.error("Worker loop error:", error);
       await sleep(Math.min(5_000, pollIntervalMs * 2));
@@ -85,7 +102,9 @@ async function runLoop() {
   }
 }
 
-runLoop().catch((error) => {
-  console.error("Worker failed to start:", error);
+runLoop().finally(async () => {
+  await Promise.all([backplane.close?.(), context.store.close?.()]);
+}).catch((error) => {
+  console.error("Worker failed:", error);
   process.exitCode = 1;
 });

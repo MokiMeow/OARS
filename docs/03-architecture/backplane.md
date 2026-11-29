@@ -22,6 +22,14 @@ When `OARS_BACKPLANE_MODE=queue`:
 
 - The backplane provides *at-least-once* processing under worker crashes. Connectors should be idempotent where possible.
 - Retry behavior is controlled via `OARS_BACKPLANE_MAX_ATTEMPTS` and `OARS_BACKPLANE_RETRY_DELAY_SECONDS`.
+- A claim gives the worker a lease for one attempt. The worker renews its
+  leases while processing a batch. A worker can settle only its current
+  unexpired attempt, even when worker identifiers are reused.
+- After an unrenewed lease expires, the next claim retries the job while
+  attempts remain. An exhausted job moves to `dead` for review.
+- Graceful shutdown finishes the claimed batch before closing connections.
+  An abrupt exit leaves those jobs for lease recovery. Connector calls
+  still need provider-level idempotency when their outcome is uncertain.
 
 ## Reference Docker Topology
 

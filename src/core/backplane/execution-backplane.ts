@@ -27,12 +27,17 @@ export interface ExecutionJobRecord {
 }
 
 export interface ExecutionBackplane {
+  readonly leaseDurationMs: number;
   close?(): Promise<void>;
   enqueue(action: { tenantId: string; actionId: string; requestId: string }): Promise<ExecutionJobRecord>;
   claim(workerId: string, limit: number): Promise<ExecutionJobRecord[]>;
-  complete(jobId: string, workerId: string): Promise<void>;
-  fail(jobId: string, workerId: string, error: string, retryDelaySeconds: number): Promise<ExecutionJobRecord | null>;
+  renew(lease: ExecutionLease): Promise<boolean>;
+  complete(lease: ExecutionLease): Promise<boolean>;
+  fail(lease: ExecutionLease, error: string, retryDelaySeconds: number): Promise<ExecutionJobRecord | null>;
 }
+
+export type ExecutionLease = Pick<ExecutionJobRecord, "id" | "lockedBy" | "attemptCount">;
+const LEASE_EXPIRED = "Execution lease expired before an outcome was recorded.";
 
 function safeParseInt(value: string | undefined, fallback: number, min: number): number {
   if (!value) return fallback;
@@ -65,6 +70,10 @@ export class FileExecutionBackplane implements ExecutionBackplane {
   ) {
     this.lockTimeoutSeconds = options?.lockTimeoutSeconds ?? 60;
     this.maxAttempts = options?.maxAttempts ?? 1;
+  }
+
+  get leaseDurationMs(): number {
+    return this.lockTimeoutSeconds * 1000;
   }
 
   async enqueue(action: { tenantId: string; actionId: string; requestId: string }): Promise<ExecutionJobRecord> {
@@ -100,22 +109,25 @@ export class FileExecutionBackplane implements ExecutionBackplane {
   async claim(workerId: string, limit: number): Promise<ExecutionJobRecord[]> {
     const state = this.load();
     const now = Date.now();
-    const lockCutoff = now - this.lockTimeoutSeconds * 1000;
+    const lockCutoff = now - this.leaseDurationMs;
+    let expired = false;
 
     for (const job of state.jobs) {
       if (job.status === "running" && job.lockedAt) {
         const lockedMs = Date.parse(job.lockedAt);
         if (!Number.isNaN(lockedMs) && lockedMs <= lockCutoff) {
-          job.status = "pending";
+          job.status = job.attemptCount >= job.maxAttempts ? "dead" : "pending";
+          job.lastError = LEASE_EXPIRED;
           job.lockedAt = null;
           job.lockedBy = null;
           job.updatedAt = nowIso();
+          expired = true;
         }
       }
     }
 
     const eligible = state.jobs
-      .filter((job) => job.status === "pending")
+      .filter((job) => job.status === "pending" && job.attemptCount < job.maxAttempts)
       .filter((job) => Date.parse(job.availableAt) <= now)
       .sort((a, b) => a.availableAt.localeCompare(b.availableAt));
 
@@ -130,29 +142,44 @@ export class FileExecutionBackplane implements ExecutionBackplane {
       claimed.push(job);
     }
 
-    if (claimed.length > 0) {
+    if (expired || claimed.length > 0) {
       this.save(state);
     }
     return claimed;
   }
 
-  async complete(jobId: string, workerId: string): Promise<void> {
+  private findOwnedJob(state: { jobs: ExecutionJobRecord[] }, lease: ExecutionLease): ExecutionJobRecord | undefined {
+    const cutoff = Date.now() - this.leaseDurationMs;
+    return state.jobs.find((job) => job.id === lease.id && job.status === "running" &&
+      job.lockedBy !== null && job.lockedBy === lease.lockedBy && job.attemptCount === lease.attemptCount &&
+      job.lockedAt !== null && Date.parse(job.lockedAt) > cutoff);
+  }
+
+  async renew(lease: ExecutionLease): Promise<boolean> {
     const state = this.load();
-    const job = state.jobs.find((entry) => entry.id === jobId);
-    if (!job) return;
-    if (job.lockedBy && job.lockedBy !== workerId) return;
+    const job = this.findOwnedJob(state, lease);
+    if (!job) return false;
+    job.lockedAt = job.updatedAt = nowIso();
+    this.save(state);
+    return true;
+  }
+
+  async complete(lease: ExecutionLease): Promise<boolean> {
+    const state = this.load();
+    const job = this.findOwnedJob(state, lease);
+    if (!job) return false;
     job.status = "succeeded";
     job.lockedAt = null;
     job.lockedBy = null;
     job.updatedAt = nowIso();
     this.save(state);
+    return true;
   }
 
-  async fail(jobId: string, workerId: string, error: string, retryDelaySeconds: number): Promise<ExecutionJobRecord | null> {
+  async fail(lease: ExecutionLease, error: string, retryDelaySeconds: number): Promise<ExecutionJobRecord | null> {
     const state = this.load();
-    const job = state.jobs.find((entry) => entry.id === jobId);
+    const job = this.findOwnedJob(state, lease);
     if (!job) return null;
-    if (job.lockedBy && job.lockedBy !== workerId) return null;
     job.lastError = error;
     job.lockedAt = null;
     job.lockedBy = null;
@@ -190,6 +217,7 @@ export class FileExecutionBackplane implements ExecutionBackplane {
 }
 
 type PgRow<T> = { data: T };
+const ACTIVE_LEASE = "id=$1 AND status='running' AND locked_by=$2 AND attempt_count=$3 AND locked_at > NOW() - ($4::int * INTERVAL '1 second')";
 
 export class PostgresExecutionBackplane implements ExecutionBackplane {
   private readonly pool: PgPool;
@@ -259,44 +287,49 @@ export class PostgresExecutionBackplane implements ExecutionBackplane {
     return job;
   }
 
+  get leaseDurationMs(): number {
+    return this.lockTimeoutSeconds * 1000;
+  }
+
   async claim(workerId: string, limit: number): Promise<ExecutionJobRecord[]> {
     const safeLimit = Math.min(50, Math.max(1, Math.floor(limit)));
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
-      const result = await client.query<PgRow<ExecutionJobRecord>>(
-        `WITH candidate AS (
-           SELECT id
-           FROM oars_execution_jobs
-           WHERE (
-             (status='pending' AND available_at <= NOW())
-             OR
-             (status='running' AND locked_at IS NOT NULL AND locked_at <= NOW() - ($1::text || ' seconds')::interval)
-           )
-           ORDER BY available_at ASC, created_at ASC
-           LIMIT $2
-           FOR UPDATE SKIP LOCKED
+      await client.query(
+        `WITH exhausted AS (
+           SELECT id FROM oars_execution_jobs
+           WHERE status='running' AND locked_at <= NOW() - ($1::int * INTERVAL '1 second')
+             AND attempt_count >= max_attempts
+           ORDER BY locked_at ASC
+           LIMIT $2 FOR UPDATE SKIP LOCKED
          )
          UPDATE oars_execution_jobs j
-         SET status='running',
-             attempt_count=j.attempt_count + 1,
-             locked_at=NOW(),
-             locked_by=$3,
-             updated_at=NOW(),
-             data=jsonb_set(
-               jsonb_set(
-                 jsonb_set(
-                   jsonb_set(j.data, '{status}', '\"running\"'::jsonb, true),
-                   '{attemptCount}', to_jsonb(j.attempt_count + 1), true
-                 ),
-                 '{lockedAt}', to_jsonb(NOW()::text), true
-               ),
-               '{lockedBy}', to_jsonb($3::text), true
+         SET status='dead', locked_at=NULL, locked_by=NULL, last_error=$3, updated_at=NOW(),
+             data=j.data || jsonb_build_object('status','dead','lockedAt',NULL,'lockedBy',NULL,'lastError',$3::text,'updatedAt',NOW()::text)
+         FROM exhausted WHERE j.id=exhausted.id`,
+        [this.lockTimeoutSeconds, safeLimit, LEASE_EXPIRED]
+      );
+      const result = await client.query<PgRow<ExecutionJobRecord>>(
+        `WITH candidate AS (
+           SELECT id FROM oars_execution_jobs
+           WHERE attempt_count < max_attempts AND (
+             (status='pending' AND available_at <= NOW())
+             OR (status='running' AND locked_at <= NOW() - ($1::int * INTERVAL '1 second'))
+           )
+           ORDER BY available_at ASC, created_at ASC
+           LIMIT $2 FOR UPDATE SKIP LOCKED
+         )
+         UPDATE oars_execution_jobs j
+         SET status='running', attempt_count=j.attempt_count + 1,
+             locked_at=NOW(), locked_by=$3, updated_at=NOW(),
+             data=j.data || jsonb_build_object(
+               'status','running','attemptCount',j.attempt_count+1,
+               'lockedAt',NOW()::text,'lockedBy',$3::text,'updatedAt',NOW()::text
              )
-         FROM candidate
-         WHERE j.id=candidate.id
+         FROM candidate WHERE j.id=candidate.id
          RETURNING j.data`,
-        [String(this.lockTimeoutSeconds), safeLimit, workerId]
+        [this.lockTimeoutSeconds, safeLimit, workerId]
       );
       await client.query("COMMIT");
       return result.rows.map((row) => row.data);
@@ -308,52 +341,47 @@ export class PostgresExecutionBackplane implements ExecutionBackplane {
     }
   }
 
-  async complete(jobId: string, workerId: string): Promise<void> {
-    await this.pool.query(
-      `UPDATE oars_execution_jobs
-       SET status='succeeded',
-           locked_at=NULL,
-           locked_by=NULL,
-           updated_at=NOW(),
-           data=jsonb_set(jsonb_set(jsonb_set(data, '{status}', '\"succeeded\"'::jsonb, true), '{lockedAt}', 'null'::jsonb, true), '{lockedBy}', 'null'::jsonb, true)
-       WHERE id=$1 AND (locked_by IS NULL OR locked_by=$2)`,
-      [jobId, workerId]
-    );
+  private leaseParameters(lease: ExecutionLease) {
+    return [lease.id, lease.lockedBy, lease.attemptCount, this.lockTimeoutSeconds];
   }
 
-  async fail(jobId: string, workerId: string, error: string, retryDelaySeconds: number): Promise<ExecutionJobRecord | null> {
+  async renew(lease: ExecutionLease): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE oars_execution_jobs
+       SET locked_at=NOW(), updated_at=NOW(),
+           data=data || jsonb_build_object('lockedAt', NOW()::text, 'updatedAt', NOW()::text)
+       WHERE ${ACTIVE_LEASE}`,
+      this.leaseParameters(lease)
+    );
+    return result.rowCount === 1;
+  }
+
+  async complete(lease: ExecutionLease): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE oars_execution_jobs
+       SET status='succeeded', locked_at=NULL, locked_by=NULL, updated_at=NOW(),
+           data=data || jsonb_build_object('status','succeeded','lockedAt',NULL,'lockedBy',NULL,'updatedAt',NOW()::text)
+       WHERE ${ACTIVE_LEASE}`,
+      this.leaseParameters(lease)
+    );
+    return result.rowCount === 1;
+  }
+
+  async fail(lease: ExecutionLease, error: string, retryDelaySeconds: number): Promise<ExecutionJobRecord | null> {
     const delaySeconds = Math.max(0, Math.floor(retryDelaySeconds));
     const result = await this.pool.query<PgRow<ExecutionJobRecord>>(
       `UPDATE oars_execution_jobs
        SET status = CASE WHEN attempt_count >= max_attempts THEN 'dead' ELSE 'pending' END,
-           available_at = CASE WHEN attempt_count >= max_attempts THEN available_at ELSE NOW() + ($3::text || ' seconds')::interval END,
-           locked_at = NULL,
-           locked_by = NULL,
-           last_error = $4,
-           updated_at = NOW(),
-           data = jsonb_set(
-             jsonb_set(
-               jsonb_set(
-                 jsonb_set(
-                   jsonb_set(
-                     data,
-                     '{status}',
-                     CASE WHEN attempt_count >= max_attempts THEN '\"dead\"'::jsonb ELSE '\"pending\"'::jsonb END,
-                     true
-                   ),
-                   '{availableAt}',
-                   CASE WHEN attempt_count >= max_attempts THEN data->'availableAt' ELSE to_jsonb((NOW() + ($3::text || ' seconds')::interval)::text) END,
-                   true
-                 ),
-                 '{lockedAt}', 'null'::jsonb, true
-               ),
-               '{lockedBy}', 'null'::jsonb, true
-             ),
-             '{lastError}', to_jsonb($4::text), true
+           available_at = CASE WHEN attempt_count >= max_attempts THEN available_at ELSE NOW() + ($5::int * INTERVAL '1 second') END,
+           locked_at=NULL, locked_by=NULL, last_error=$6, updated_at=NOW(),
+           data=data || jsonb_build_object(
+             'status', CASE WHEN attempt_count >= max_attempts THEN 'dead' ELSE 'pending' END,
+             'availableAt', CASE WHEN attempt_count >= max_attempts THEN available_at ELSE NOW() + ($5::int * INTERVAL '1 second') END,
+             'lockedAt', NULL, 'lockedBy', NULL, 'lastError', $6::text, 'updatedAt', NOW()::text
            )
-       WHERE id=$1 AND (locked_by IS NULL OR locked_by=$2)
+       WHERE ${ACTIVE_LEASE}
        RETURNING data`,
-      [jobId, workerId, String(delaySeconds), error]
+      [...this.leaseParameters(lease), delaySeconds, error]
     );
     return result.rows[0]?.data ?? null;
   }
