@@ -24,7 +24,7 @@ interface ImmutableLedgerEntry {
 }
 
 interface LedgerSnapshot {
-  contents: string;
+  contents: Buffer;
   entries: ImmutableLedgerEntry[];
 }
 
@@ -38,8 +38,11 @@ function normalizeRecord(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function serializeEntries(entries: ImmutableLedgerEntry[]): string {
-  return entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
+const newline = Buffer.from("\n");
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function serializeEntries(entries: ImmutableLedgerEntry[]): Buffer {
+  return Buffer.from(entries.map((entry) => `${JSON.stringify(entry)}\n`).join(""));
 }
 
 function hashEntry(entry: HashedEntryFields): string {
@@ -57,16 +60,19 @@ function archiveIdentity(entry: ImmutableLedgerEntry): string {
   ]);
 }
 
-function extendFile(path: string, previous: string, next: ImmutableLedgerEntry[]): void {
-  writeFileAtomically(path, (fd) => {
-    writeFileSync(fd, previous, "utf8");
-    if (previous.length > 0 && !previous.endsWith("\n")) writeFileSync(fd, "\n", "utf8");
-    writeFileSync(fd, serializeEntries(next), "utf8");
-  });
+function extendSnapshot(previous: Buffer, next: ImmutableLedgerEntry[]): Buffer {
+  const extra = serializeEntries(next);
+  return previous.length > 0 && previous.at(-1) !== newline[0]
+    ? Buffer.concat([previous, newline, extra]) : Buffer.concat([previous, extra]);
+}
+
+function publishSnapshot(path: string, contents: Buffer): void {
+  writeFileAtomically(path, (fd) => writeFileSync(fd, contents));
 }
 
 export class ImmutableLedgerService {
   private readonly storagePath: string;
+  private verifiedSnapshot: LedgerSnapshot | undefined;
 
   constructor(private readonly filePath = process.env.OARS_IMMUTABLE_LEDGER_PATH ?? "data/immutable-ledger.ndjson") {
     try {
@@ -114,7 +120,7 @@ export class ImmutableLedgerService {
       .sort((a, b) => b.sequence - a.sequence);
     const safeLimit = Math.min(500, Math.max(1, limit));
     return {
-      items: filtered.slice(0, safeLimit),
+      items: structuredClone(filtered.slice(0, safeLimit)),
       total: filtered.length
     };
   }
@@ -143,8 +149,10 @@ export class ImmutableLedgerService {
     errors: string[];
   } {
     try {
-      const { entries } = this.readSnapshot(this.storagePath);
+      const snapshot = this.parseSnapshot(this.readContents(this.storagePath));
+      const { entries } = snapshot;
       const validation = this.validateEntries(entries);
+      if (validation.isValid) this.verifiedSnapshot = snapshot;
       return {
         isValid: validation.isValid,
         checkedEntries: entries.length,
@@ -199,16 +207,18 @@ export class ImmutableLedgerService {
     if (prune.length > 0) {
       // Publish the archive first. If the second publication is interrupted,
       // retry can recognize the same entries while the live chain is intact.
-      const archive = this.readSnapshot(archivePath);
+      const archive = this.parseSnapshot(this.readContents(archivePath));
       if (archive.entries.some((entry) => hashEntry(entry) !== entry.entryHash ||
           sha256Hex(canonicalStringify(entry.payload)) !== entry.payloadHash)) {
         throw new Error("Immutable ledger archive verification failed.");
       }
       const archived = new Set(archive.entries.map(archiveIdentity));
       const missing = prune.filter((entry) => !archived.has(archiveIdentity(entry)));
-      if (missing.length > 0) extendFile(archivePath, archive.contents, missing);
+      if (missing.length > 0) publishSnapshot(archivePath, extendSnapshot(archive.contents, missing));
       const rebuilt = this.rebuildEntries(keep);
-      writeFileAtomically(this.storagePath, (fd) => writeFileSync(fd, serializeEntries(rebuilt), "utf8"));
+      const contents = serializeEntries(rebuilt);
+      publishSnapshot(this.storagePath, contents);
+      this.verifiedSnapshot = { contents, entries: rebuilt };
     }
 
     return {
@@ -243,7 +253,9 @@ export class ImmutableLedgerService {
     const sequence = (previous?.sequence ?? 0) + 1;
     const appendedAt = nowIso();
     const prevEntryHash = previous?.entryHash ?? null;
-    const payloadHash = sha256Hex(canonicalStringify(payload));
+    // Hash the same representation that will survive the JSON write.
+    const persistedPayload = normalizeRecord(JSON.parse(JSON.stringify(payload)));
+    const payloadHash = sha256Hex(canonicalStringify(persistedPayload));
     const entryHash = hashEntry({ sequence, tenantId, entityType, entityId, occurredAt, appendedAt, prevEntryHash, payloadHash });
 
     const entry: ImmutableLedgerEntry = {
@@ -257,33 +269,41 @@ export class ImmutableLedgerService {
       prevEntryHash,
       payloadHash,
       entryHash,
-      payload
+      payload: persistedPayload
     };
 
-    extendFile(this.storagePath, snapshot.contents, [entry]);
-    return entry;
+    const contents = extendSnapshot(snapshot.contents, [entry]);
+    publishSnapshot(this.storagePath, contents);
+    this.verifiedSnapshot = { contents, entries: [...snapshot.entries, entry] };
+    return structuredClone(entry);
   }
 
   private readVerified(): LedgerSnapshot {
-    const snapshot = this.readSnapshot(this.storagePath);
+    const contents = this.readContents(this.storagePath);
+    // There is no metadata or in-memory shortcut for another writer's change.
+    if (this.verifiedSnapshot?.contents.equals(contents)) return this.verifiedSnapshot;
+    const snapshot = this.parseSnapshot(contents);
     const validation = this.validateEntries(snapshot.entries);
     if (!validation.isValid) {
       throw new Error(`Immutable ledger integrity check failed: ${validation.errors.join("; ")}`);
     }
+    this.verifiedSnapshot = snapshot;
     return snapshot;
   }
 
-  private readSnapshot(path: string): LedgerSnapshot {
-    let contents: string;
+  private readContents(path: string): Buffer {
     try {
-      contents = readFileSync(path, "utf8");
+      return readFileSync(path);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { contents: "", entries: [] };
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return Buffer.alloc(0);
       throw error;
     }
+  }
+
+  private parseSnapshot(contents: Buffer): LedgerSnapshot {
     const entries: ImmutableLedgerEntry[] = [];
     try {
-      for (const line of contents.split("\n").filter((value) => value.trim())) {
+      for (const line of utf8.decode(contents).split("\n").filter((value) => value.trim())) {
         entries.push(this.parseEntry(line));
       }
     } catch {

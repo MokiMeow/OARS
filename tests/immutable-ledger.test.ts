@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -53,6 +53,31 @@ describe("shared immutable ledger", () => {
     expect(readFileSync(path, "utf8")).toBe(committed);
     expect(readdirSync(root)).toEqual(["ledger.ndjson"]);
     expect(ledger.verifyIntegrity()).toMatchObject({ isValid: true, checkedEntries: 1 });
+  });
+
+  it("matches committed bytes and isolates cached history from caller objects", () => {
+    const { path, ledger } = fixture();
+    const source = event("fixture-a");
+    source.payload.timestamp = new Date("2026-10-01T00:00:00.000Z");
+    const appended = ledger.appendSecurityEvent(source);
+    expect(appended.payload.payload).toEqual({ id: "fixture-a", timestamp: "2026-10-01T00:00:00.000Z" });
+    appended.payload.id = "edited-output";
+    source.payload.id = "edited-input";
+    const returned = ledger.listEntriesByTenant("tenant_alpha").items[0]!;
+    expect(returned.payload.id).toBe("fixture-a");
+    expect(returned.payload.payload).toMatchObject({ id: "fixture-a" });
+    returned.payload.id = "edited-list";
+    expect(ledger.listEntriesByTenant("tenant_alpha").items[0]?.payload.id).toBe("fixture-a");
+
+    const stats = statSync(path);
+    const committed = readFileSync(path, "utf8");
+    const different = committed.replace('"id":"fixture-a"', '"id":"fixture-b"');
+    expect(Buffer.byteLength(different)).toBe(Buffer.byteLength(committed));
+    writeFileSync(path, different, "utf8");
+    utimesSync(path, stats.atime, stats.mtime);
+    expect(() => ledger.status()).toThrow("integrity check failed");
+    expect(() => ledger.appendSecurityEvent(event("fixture-c"))).toThrow("integrity check failed");
+    expect(readFileSync(path, "utf8")).toBe(different);
   });
 
   it("reconciles an interruption after the archive commit and preserves a later append", async () => {

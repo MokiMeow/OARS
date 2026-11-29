@@ -51,7 +51,8 @@ snapshot. Readers can validate the last published file while another process
 stages an update. Keep the ledger on a local filesystem and coordinate upgrades
 so every writer uses the lock.
 Append cost grows with the size of the active file, which is copied on each
-publication. Retention moves older entries to a separate archive.
+publication. Repeated writes can reuse validated entries when the current file
+bytes match the prior snapshot. Retention moves older entries to a separate archive.
 
 Retention publishes the archive before replacing the live ledger. A retry
 recognizes records already archived when the first publication completed.
