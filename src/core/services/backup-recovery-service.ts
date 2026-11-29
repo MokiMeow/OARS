@@ -83,9 +83,16 @@ export interface DisasterRecoveryDrillReport {
 
 interface BackupRecoveryServiceOptions {
   managedFiles: BackupManagedFileSpec[];
+  databaseBacked?: boolean | undefined;
   backupRootPath?: string | undefined;
   drillReportsPath?: string | undefined;
   drillWorkspacePath?: string | undefined;
+}
+
+const DATABASE_BACKUP_REASON = "File backup, restore and drill operations are unavailable with PostgreSQL storage. Use a database-native recovery procedure.";
+
+class BackupUnavailableError extends Error {
+  readonly statusCode = 409;
 }
 
 function checksumForUtf8File(filePath: string): { sha256: string; sizeBytes: number } {
@@ -144,11 +151,13 @@ function asErrorMessage(error: unknown): string {
 
 export class BackupRecoveryService {
   private readonly managedFiles: BackupManagedFileSpec[];
+  private readonly databaseBacked: boolean;
   private readonly backupRootPath: string;
   private readonly drillReportsPath: string;
   private readonly drillWorkspacePath: string;
 
   constructor(options: BackupRecoveryServiceOptions) {
+    this.databaseBacked = options.databaseBacked ?? false;
     this.managedFiles = options.managedFiles.map((file) => ({
       id: file.id,
       path: file.path,
@@ -173,6 +182,7 @@ export class BackupRecoveryService {
   }
 
   createBackup(createdBy: string, reason?: string): BackupCreateResult {
+    this.requireFileStorage();
     const backupId = createId("bkp");
     const backupPath = this.resolveBackupPath(backupId);
     ensureDirectory(backupPath);
@@ -250,6 +260,7 @@ export class BackupRecoveryService {
   }
 
   restoreBackup(backupId: string, restoredBy: string, reason?: string, options?: RestoreOptions): BackupRestoreResult {
+    this.requireFileStorage();
     const backupPath = this.resolveBackupPath(backupId);
     const manifest = this.readManifest(backupPath);
     const createPreRestoreSnapshot = options?.createPreRestoreSnapshot ?? true;
@@ -299,6 +310,7 @@ export class BackupRecoveryService {
   }
 
   runBackupRestoreDrill(triggeredBy: string, reason?: string): DisasterRecoveryDrillReport {
+    this.requireFileStorage();
     const drillId = createId("drill");
     const startedAt = nowIso();
     const checks: DisasterRecoveryDrillCheck[] = [];
@@ -470,6 +482,8 @@ export class BackupRecoveryService {
   }
 
   backupStorageStatus(): {
+    fileOperationsAvailable: boolean;
+    unavailableReason: string | null;
     backupRootPath: string;
     drillReportsPath: string;
     drillWorkspacePath: string;
@@ -482,6 +496,8 @@ export class BackupRecoveryService {
     const backups = this.listBackups(200);
     const drills = this.listDrillReports(200);
     return {
+      fileOperationsAvailable: !this.databaseBacked,
+      unavailableReason: this.databaseBacked ? DATABASE_BACKUP_REASON : null,
       backupRootPath: this.backupRootPath,
       drillReportsPath: this.drillReportsPath,
       drillWorkspacePath: this.drillWorkspacePath,
@@ -497,6 +513,10 @@ export class BackupRecoveryService {
         sizeBytes: existsSync(file.path) ? statSync(file.path).size : 0
       }))
     };
+  }
+
+  private requireFileStorage(): void {
+    if (this.databaseBacked) throw new BackupUnavailableError(DATABASE_BACKUP_REASON);
   }
 
   private persistManifest(backupPath: string, manifest: BackupManifest): void {

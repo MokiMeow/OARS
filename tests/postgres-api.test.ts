@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { expect, it } from "vitest";
@@ -30,6 +30,7 @@ function createTestServer(options?: PlatformContextOptions) {
   const drillReportsPath = options?.drillReportsPath ?? join(baseDir, `${suffix}-drill-reports`);
   const drillWorkspacePath = options?.drillWorkspacePath ?? join(baseDir, `${suffix}-drill-workspace`);
   const context = createPlatformContext({
+    dataFilePath: join(baseDir, "state.json"),
     keyFilePath,
     ledgerFilePath,
     vaultFilePath,
@@ -165,6 +166,35 @@ describePostgres("OARS API (Postgres store)", () => {
       expect(replay.statusCode).toBe(202);
       const replayBody = replay.json() as { actionId: string };
       expect(replayBody.actionId).toBe(actionBody.actionId);
+
+      // A leftover local state file cannot make a file-only backup look
+      // complete when the active action and policy data live in PostgreSQL.
+      const stalePath = join(baseDir, "state.json");
+      const staleState = '{"actions":[]}';
+      writeFileSync(stalePath, staleState, "utf8");
+      const backupStatus = await app.inject({
+        method: "GET", url: "/v1/admin/backups/status", headers: adminAuthHeader
+      });
+      expect(backupStatus.json()).toMatchObject({
+        fileOperationsAvailable: false,
+        unavailableReason: expect.stringContaining("PostgreSQL"),
+        backupCount: 0
+      });
+      for (const [url, payload] of [
+        ["/v1/admin/backups", {}],
+        ["/v1/admin/backups/restore", { backupId: "bkp_fixture" }],
+        ["/v1/admin/backups/drills", {}]
+      ] as const) {
+        const response = await app.inject({ method: "POST", url, headers: adminAuthHeader, payload });
+        expect(response.statusCode).toBe(409);
+        expect(response.json()).toMatchObject({ error: { message: expect.stringContaining("PostgreSQL") } });
+      }
+      expect(readFileSync(stalePath, "utf8")).toBe(staleState);
+      const history = await app.inject({
+        method: "GET", url: "/v1/admin/backups", headers: adminAuthHeader
+      });
+      expect(history.statusCode).toBe(200);
+      expect(history.json()).toEqual({ items: [] });
 
       const missing = new URL(postgres.url);
       missing.pathname += "_missing";

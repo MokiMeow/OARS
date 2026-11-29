@@ -4,6 +4,38 @@
 
 Validate backup integrity, restore readiness, and disaster recovery drill evidence for OARS control-plane artifacts.
 
+These steps cover the file-backed platform. First check
+`GET /v1/admin/backups/status` for `fileOperationsAvailable: true`.
+When the platform store or execution queue uses PostgreSQL, the file
+backup, restore and drill commands refuse the operation. Catalog and
+historical report reads remain available. Use the deployment's database
+backup procedure together with its separate local control-plane artifacts.
+Rehearse recovery in a disposable environment before applying it to live data.
+
+[PostgreSQL backup and restore](https://www.postgresql.org/docs/17/backup.html)
+
+### PostgreSQL rehearsal
+
+Select a disposable source and a new empty rehearsal database through your
+normal PostgreSQL client connection settings. Use a fresh archive path in a
+private directory. The following PowerShell commands show a schema and data
+rehearsal. Role ownership and privileges need their own deployment procedure.
+
+```powershell
+pg_dump --format=custom --file $ArchivePath --dbname $SourceDatabase
+createdb $RehearsalDatabase
+pg_restore --exit-on-error --single-transaction --no-owner --no-privileges --dbname $RehearsalDatabase $ArchivePath
+```
+
+Before restart, compare the expected policy, action, receipt, and security-event
+row counts in the source and rehearsal databases. Start a separate OARS
+process against the restored database with the corresponding local artifacts.
+Read a known action and policy by ID, verify its receipt through
+`POST /v1/receipts/verify`, and check the expected ledger head through
+`GET /v1/admin/ledger/verify`. The database archive contains schema and rows.
+The deployment's separate artifact recovery procedure covers the local signing
+and ledger files.
+
 ## Triggers
 
 - Quarterly disaster recovery drill schedule.

@@ -28,7 +28,7 @@ import { TenantAdminService } from "./tenant-admin-service.js";
 import { VaultSecretService } from "./vault-secret-service.js";
 import { ConnectorRegistry } from "../connectors/registry.js";
 import type { AuthServiceOptions } from "./auth-service.js";
-import { createExecutionBackplaneFromEnv, type ExecutionBackplane } from "../backplane/execution-backplane.js";
+import { createExecutionBackplaneFromEnv, PostgresExecutionBackplane, type ExecutionBackplane } from "../backplane/execution-backplane.js";
 import { dirname } from "node:path";
 
 export interface PlatformContext {
@@ -107,6 +107,7 @@ export function createPlatformContext(options?: PlatformContextOptions): Platfor
   const immutableLedgerService = new ImmutableLedgerService(ledgerFilePath);
   const vaultSecretService = new VaultSecretService(vaultFilePath);
   const backupRecoveryService = new BackupRecoveryService({
+    databaseBacked: storeMode === "postgres" || executionBackplane instanceof PostgresExecutionBackplane,
     managedFiles: [
       {
         id: "state",
