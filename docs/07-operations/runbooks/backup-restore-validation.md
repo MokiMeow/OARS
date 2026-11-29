@@ -12,6 +12,15 @@ historical report reads remain available. Use the deployment's database
 backup procedure together with its separate local control-plane artifacts.
 Rehearse recovery in a disposable environment before applying it to live data.
 
+From the repo root, run the offline file recovery regression with Node.js 24
+and npm 11.16.0. It uses a disposable fixture to exercise relocated restore,
+missing archive artifacts, legacy queue inventory and restoration of queued work.
+
+```powershell
+npm ci
+npm test -- tests/backup-ledger.test.ts --maxWorkers=1
+```
+
 [PostgreSQL backup and restore](https://www.postgresql.org/docs/17/backup.html)
 
 ### PostgreSQL rehearsal
