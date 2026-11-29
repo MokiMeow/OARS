@@ -165,6 +165,20 @@ describePostgres("OARS API (Postgres store)", () => {
       expect(replay.statusCode).toBe(202);
       const replayBody = replay.json() as { actionId: string };
       expect(replayBody.actionId).toBe(actionBody.actionId);
+
+      const missing = new URL(postgres.url);
+      missing.pathname += "_missing";
+      const failed = createTestServer({ ...options, postgresUrl: missing.href });
+      try {
+        await expect(failed.app.listen({ host: "127.0.0.1", port: 0 })).rejects.toMatchObject({ code: "3D000" });
+        expect(failed.app.server.listening).toBe(false);
+      } finally {
+        try {
+          await failed.app.close();
+        } finally {
+          cleanup([failed.baseDir]);
+        }
+      }
     } finally {
       try {
         await Promise.all([app.close(), replica.app.close()]);

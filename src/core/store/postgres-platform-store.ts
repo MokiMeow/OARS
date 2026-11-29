@@ -435,7 +435,7 @@ const MIGRATIONS: Migration[] = [
 
 export class PostgresPlatformStore implements PlatformStore {
   private readonly pool: PgPool;
-  private readonly ready: Promise<void>;
+  private ready: Promise<void> | undefined;
   private readonly dataProtectionService: DataProtectionService;
 
   constructor(connectionString: string, dataProtectionService?: DataProtectionService) {
@@ -444,11 +444,10 @@ export class PostgresPlatformStore implements PlatformStore {
       console.warn("PostgreSQL platform store lost an idle connection.");
     });
     this.dataProtectionService = dataProtectionService ?? new DataProtectionService();
-    this.ready = this.init();
   }
 
   async close(): Promise<void> {
-    await this.ready.catch(() => undefined);
+    await this.ready?.catch(() => undefined);
     await this.pool.end();
   }
 
@@ -482,8 +481,9 @@ export class PostgresPlatformStore implements PlatformStore {
     }
   }
 
-  private async ensureReady(): Promise<void> {
-    await this.ready;
+  ensureReady(): Promise<void> {
+    this.ready ??= this.init();
+    return this.ready;
   }
 
   async getAction(actionId: string): Promise<ActionRecord | undefined> {

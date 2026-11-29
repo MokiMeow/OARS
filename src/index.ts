@@ -31,7 +31,10 @@ app
     const isTls = Boolean(process.env.OARS_TLS_KEY_PATH && process.env.OARS_TLS_CERT_PATH);
     console.log(`OARS API listening on ${isTls ? "https" : "http"}://${host}:${port}`);
   })
-  .catch((error) => {
+  .catch(async (error) => {
     console.error("Failed to start OARS API:", error);
     process.exitCode = 1;
+    await app.close().catch(() => {
+      console.error("Failed to close OARS API after startup failure.");
+    });
   });

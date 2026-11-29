@@ -84,6 +84,8 @@ async function processBatch(jobs: ExecutionJobRecord[]): Promise<void> {
 }
 
 async function runLoop() {
+  await context.store.ensureReady?.();
+  if (isShuttingDown) return;
   console.log(`OARS worker ${workerId} started (poll=${pollIntervalMs}ms, claimLimit=${claimLimit}).`);
 
   while (!isShuttingDown) {

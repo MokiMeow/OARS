@@ -95,6 +95,7 @@ function normalizeApprovalRecord(input: ApprovalRecord): ApprovalRecord {
 }
 
 export interface PlatformStore {
+  ensureReady?(): Promise<void>;
   close?(): Promise<void>;
 
   getAction(actionId: string): Promise<ActionRecord | undefined>;
