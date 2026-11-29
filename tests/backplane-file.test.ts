@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
+import { setTimeout as sleep } from "node:timers/promises";
 import { FileExecutionBackplane, type ExecutionJobRecord } from "../src/core/backplane/execution-backplane.js";
+import { withAsyncFileWriteLock } from "../src/lib/atomic-file.js";
 
 const run = promisify(execFile);
 
@@ -99,9 +101,52 @@ describe("FileExecutionBackplane", () => {
       expect(readFileSync(queuePath, "utf8")).toBe("{invalid");
       writeFileSync(queuePath, '{"jobs":[]}', "utf8");
       mkdirSync(`${queuePath}.lock`);
+      const started = performance.now();
       await expect(queue.enqueue(action)).rejects.toThrow("Execution queue file is locked.");
+      expect(performance.now() - started).toBeGreaterThanOrEqual(1_900);
+      expect(existsSync(`${queuePath}.lock`)).toBe(true);
       expect(readFileSync(queuePath, "utf8")).toBe('{"jobs":[]}');
     } finally {
+      rmSync(baseDir, { force: true, recursive: true });
+    }
+  });
+
+  it("waits for an active owner beyond the old contention budget", async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), "oars-backplane-contention-"));
+    const queuePath = join(baseDir, "queue.json");
+    const lock = `${queuePath}.lock`;
+    try {
+      const queue = new FileExecutionBackplane(queuePath);
+      const action = { tenantId: "fixture", actionId: "first-action", requestId: "fixture-request" };
+      const expected = await queue.enqueue(action);
+      const backup = readFileSync(queuePath);
+      mkdirSync(lock);
+      const release = sleep(250).then(() => rmdirSync(lock));
+      try {
+        await expect(queue.enqueue(action)).resolves.toEqual(expected);
+      } finally {
+        await release;
+      }
+      expect(readFileSync(queuePath)).toEqual(backup);
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      rmSync(baseDir, { force: true, recursive: true });
+    }
+  });
+
+  it("releases an acquisition that completes too late without mutating the queue", async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), "oars-backplane-late-lock-"));
+    const queuePath = join(baseDir, "queue.json");
+    const lock = `${queuePath}.lock`;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => existsSync(lock) ? 301 : 0);
+    const update = vi.fn();
+    try {
+      await expect(withAsyncFileWriteLock(queuePath, "Execution queue file", 300, update))
+        .rejects.toThrow("Execution queue file is locked.");
+      expect(update).not.toHaveBeenCalled();
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      clock.mockRestore();
       rmSync(baseDir, { force: true, recursive: true });
     }
   });

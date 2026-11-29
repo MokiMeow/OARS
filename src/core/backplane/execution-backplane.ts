@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { withFileWriteLock, writeJsonAtomically } from "../../lib/atomic-file.js";
+import { withAsyncFileWriteLock, writeJsonAtomically } from "../../lib/atomic-file.js";
 import { nowIso } from "../../lib/time.js";
 import { createId } from "../../lib/id.js";
 import type { Pool as PgPool } from "pg";
@@ -39,6 +39,7 @@ export interface ExecutionBackplane {
 
 export type ExecutionLease = Pick<ExecutionJobRecord, "id" | "lockedBy" | "attemptCount">;
 const LEASE_EXPIRED = "Execution lease expired before an outcome was recorded.";
+const FILE_QUEUE_LOCK_WAIT_MS = 2_000;
 
 function safeParseInt(value: string | undefined, fallback: number, min: number): number {
   if (!value) return fallback;
@@ -220,8 +221,8 @@ export class FileExecutionBackplane implements ExecutionBackplane {
     writeJsonAtomically(this.filePath, state);
   }
 
-  private withState<T>(update: (state: FileQueueState) => T): T {
-    return withFileWriteLock(this.filePath, "Execution queue file", () => update(this.load()));
+  private withState<T>(update: (state: FileQueueState) => T): Promise<T> {
+    return withAsyncFileWriteLock(this.filePath, "Execution queue file", FILE_QUEUE_LOCK_WAIT_MS, () => update(this.load()));
   }
 }
 

@@ -1,5 +1,7 @@
 import { closeSync, fsyncSync, mkdirSync, openSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { createId } from "./id.js";
 
 const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
@@ -51,6 +53,33 @@ export function withFileWriteLock<T>(path: string, storeName: string, write: () 
     }
   }
   try {
+    return write();
+  } finally {
+    rmdirSync(lock);
+  }
+}
+
+/** Bounds contention without stopping the event loop. The owner writes synchronously. */
+export async function withAsyncFileWriteLock<T>(
+  path: string, storeName: string, timeoutMs: number, write: () => T
+): Promise<T> {
+  await mkdir(dirname(path), { recursive: true });
+  const lock = `${path}.lock`;
+  const deadline = performance.now() + timeoutMs;
+  for (let delay = 4; ; delay = Math.min(delay * 2, 64)) {
+    if (performance.now() >= deadline) throw new Error(`${storeName} is locked.`);
+    try {
+      await mkdir(lock, { mode: 0o700 });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new Error(`${storeName} is locked.`);
+      await sleep(Math.min(delay, remaining));
+    }
+  }
+  try {
+    if (performance.now() >= deadline) throw new Error(`${storeName} is locked.`);
     return write();
   } finally {
     rmdirSync(lock);

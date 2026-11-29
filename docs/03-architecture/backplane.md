@@ -17,6 +17,8 @@ When `OARS_BACKPLANE_MODE=queue`:
 
 - `OARS_BACKPLANE_DRIVER=postgres` (recommended): durable queue stored in Postgres (`oars_execution_jobs`).
 - `OARS_BACKPLANE_DRIVER=file`: local JSON queue file (development only).
+  File queue operations wait up to two seconds for the current writer to finish.
+  A lock that survives this window requires operator investigation before retry.
 
 ## Operational Notes
 
