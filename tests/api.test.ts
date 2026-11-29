@@ -268,6 +268,54 @@ describe("OARS API", () => {
     }
   });
 
+  it("reserves a pending idempotency key before another submission can run", async () => {
+    const { app, context, dataFilePath, keyFilePath } = createTestServer();
+    const realSubmit = context.actionService.submitAction.bind(context.actionService);
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => { enter = resolve; });
+    const proceed = new Promise<void>((resolve) => { release = resolve; });
+    const submit = vi.spyOn(context.actionService, "submitAction").mockImplementationOnce(async (...args) => {
+      enter();
+      await proceed;
+      return realSubmit(...args);
+    });
+    const payload = {
+      tenantId: "tenant_alpha",
+      agentId: "fixture",
+      resource: { toolId: "database", operation: "drop_database", target: "fixture" },
+      input: {}
+    };
+    const send = (input: Record<string, unknown> = {}) => app.inject({
+      method: "POST", url: "/v1/actions", headers: { ...adminAuthHeader, "Idempotency-Key": "same-action" },
+      payload: { ...payload, input }
+    });
+    const first = send();
+    try {
+      await Promise.race([entered, first.then(() => { throw new Error("Submission returned before the reservation test entered it."); })]);
+      const concurrent = await send();
+      expect(concurrent.statusCode).toBe(409);
+      const pending = concurrent.json();
+      expect(pending).toMatchObject({ error: { code: "idempotency_pending" }, actionId: expect.stringMatching(/^act_/) });
+      expect((await send({ changed: true })).json()).toMatchObject({ error: { code: "idempotency_conflict" } });
+      expect(submit).toHaveBeenCalledOnce();
+      const persisted = JSON.parse(readFileSync(dataFilePath, "utf8"));
+      expect(persisted.idempotencyRecords).toMatchObject([{ state: "pending", actionId: pending.actionId }]);
+      release();
+      const completed = await first;
+      expect(completed.statusCode).toBe(202);
+      expect(completed.json().actionId).toBe(pending.actionId);
+      expect((await send()).json()).toEqual(completed.json());
+      expect(submit).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      await first;
+      submit.mockRestore();
+      await app.close();
+      cleanup([dataFilePath, keyFilePath]);
+    }
+  });
+
   it("supports Idempotency-Key for action submission replay and rejects mismatched replays", async () => {
     const { app, dataFilePath, keyFilePath } = createTestServer();
     try {

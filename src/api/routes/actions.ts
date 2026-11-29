@@ -53,12 +53,27 @@ export function registerActionRoutes(app: FastifyInstance, context: PlatformCont
             input: effectivePayload.input
           })
         );
-        const existing = await context.store.getIdempotencyRecord(
-          effectivePayload.tenantId,
-          claims.subject,
+        const actionId = createId("act");
+        const requestId = requestIdFromHeaders(request.headers as Record<string, unknown>);
+        const reservation = {
+          id: createId("idem"),
+          key: idempotencyKey,
+          tenantId: effectivePayload.tenantId,
+          subject: claims.subject,
           endpoint,
-          idempotencyKey
-        );
+          requestHash,
+          createdAt: nowIso()
+        };
+        const existing = await context.store.reserveIdempotencyRecord({
+          ...reservation,
+          state: "pending",
+          actionId,
+          responseStatus: 409,
+          responseBody: {
+            error: { code: "idempotency_pending", message: "The original request has no recorded response yet." },
+            actionId
+          }
+        });
         if (existing) {
           if (existing.requestHash !== requestHash) {
             throw new HttpError(
@@ -70,18 +85,12 @@ export function registerActionRoutes(app: FastifyInstance, context: PlatformCont
           return reply.status(existing.responseStatus).send(existing.responseBody);
         }
 
-        const requestId = requestIdFromHeaders(request.headers as Record<string, unknown>);
-        const result = await context.actionService.submitAction(effectivePayload, requestId);
-        await context.store.saveIdempotencyRecord({
-          id: createId("idem"),
-          key: idempotencyKey,
-          tenantId: effectivePayload.tenantId,
-          subject: claims.subject,
-          endpoint,
-          requestHash,
+        const result = await context.actionService.submitAction(effectivePayload, requestId, actionId);
+        await context.store.completeIdempotencyRecord({
+          ...reservation,
+          state: "completed",
           responseStatus: 202,
-          responseBody: result as unknown as Record<string, unknown>,
-          createdAt: nowIso()
+          responseBody: result as unknown as Record<string, unknown>
         });
         return reply.status(202).send(result);
       }

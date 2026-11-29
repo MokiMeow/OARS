@@ -23,6 +23,8 @@ import type {
   AlertRoutingRuleRecord,
   TenantRecord,
   IdempotencyRecord,
+  PendingIdempotencyRecord,
+  CompletedIdempotencyRecord,
   TenantMemberRecord
 } from "../types/domain.js";
 import { DataProtectionService } from "../services/data-protection-service.js";
@@ -204,7 +206,8 @@ export interface PlatformStore {
     endpoint: string,
     key: string
   ): Promise<IdempotencyRecord | undefined>;
-  saveIdempotencyRecord(record: IdempotencyRecord): Promise<void>;
+  reserveIdempotencyRecord(record: PendingIdempotencyRecord): Promise<IdempotencyRecord | undefined>;
+  completeIdempotencyRecord(record: CompletedIdempotencyRecord): Promise<void>;
   pruneIdempotencyRecords(olderThanIso: string): Promise<number>;
 }
 
@@ -832,6 +835,10 @@ export class FilePlatformStore implements PlatformStore {
     endpoint: string,
     key: string
   ): Promise<IdempotencyRecord | undefined> {
+    return this.findIdempotencyRecord(tenantId, subject, endpoint, key);
+  }
+
+  private findIdempotencyRecord(tenantId: string, subject: string, endpoint: string, key: string): IdempotencyRecord | undefined {
     return this.state.idempotencyRecords.find(
       (entry) =>
         entry.tenantId === tenantId &&
@@ -841,14 +848,30 @@ export class FilePlatformStore implements PlatformStore {
     );
   }
 
-  async saveIdempotencyRecord(record: IdempotencyRecord): Promise<void> {
-    const index = this.state.idempotencyRecords.findIndex((entry) => entry.id === record.id);
-    if (index >= 0) {
-      this.state.idempotencyRecords[index] = record;
-    } else {
-      this.state.idempotencyRecords.push(record);
+  async reserveIdempotencyRecord(record: PendingIdempotencyRecord): Promise<IdempotencyRecord | undefined> {
+    const previous = this.findIdempotencyRecord(record.tenantId, record.subject, record.endpoint, record.key);
+    if (previous) return previous;
+    this.writeIdempotencyRecords([...this.state.idempotencyRecords, record]);
+    return undefined;
+  }
+
+  async completeIdempotencyRecord(record: CompletedIdempotencyRecord): Promise<void> {
+    const current = this.findIdempotencyRecord(record.tenantId, record.subject, record.endpoint, record.key);
+    if (current?.state !== "pending" || current.id !== record.id) {
+      throw new Error("Idempotency reservation expired or was already completed.");
     }
-    this.persist();
+    this.writeIdempotencyRecords(this.state.idempotencyRecords.map((entry) => entry === current ? record : entry));
+  }
+
+  private writeIdempotencyRecords(records: IdempotencyRecord[]): void {
+    const previous = this.state.idempotencyRecords;
+    this.state.idempotencyRecords = records;
+    try {
+      this.persist(true);
+    } catch (error) {
+      this.state.idempotencyRecords = previous;
+      throw error;
+    }
   }
 
   async pruneIdempotencyRecords(olderThanIso: string): Promise<number> {
@@ -857,13 +880,13 @@ export class FilePlatformStore implements PlatformStore {
       return 0;
     }
     const before = this.state.idempotencyRecords.length;
-    this.state.idempotencyRecords = this.state.idempotencyRecords.filter((entry) => {
+    const retained = this.state.idempotencyRecords.filter((entry) => {
       const createdAt = Date.parse(entry.createdAt);
       return Number.isNaN(createdAt) ? true : createdAt >= cutoff;
     });
-    const pruned = before - this.state.idempotencyRecords.length;
+    const pruned = before - retained.length;
     if (pruned > 0) {
-      this.persist();
+      this.writeIdempotencyRecords(retained);
     }
     return pruned;
   }

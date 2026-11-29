@@ -6,6 +6,16 @@
 - Auth: OAuth2 bearer tokens (scoped)
 - Content type: `application/json`
 - Idempotency header: `Idempotency-Key`
+
+OARS reserves an action submission key before evaluating or executing the action.
+The key is scoped to the tenant, authenticated subject and endpoint. Repeating a
+completed request returns its stored response. A key with a different payload
+returns `409 idempotency_conflict`.
+
+A duplicate whose original response is missing returns `409 idempotency_pending`
+with the reserved action ID. Retry the same key or check `GET /v1/actions/{actionId}`.
+After interruption the record remains pending until the retention policy removes
+it, so an uncertain submission is never retried automatically during that window.
 - Correlation header: `X-Request-Id`
 - Service workload identity headers (when mTLS enforcement enabled):
   - `X-OARS-mTLS-Subject`

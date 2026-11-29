@@ -14,6 +14,8 @@ import type {
   EvidenceGraphNodeRecord,
   EvidenceNodeType,
   IdempotencyRecord,
+  PendingIdempotencyRecord,
+  CompletedIdempotencyRecord,
   LedgerRetentionPolicyRecord,
   PolicyDocument,
   ScimGroupRecord,
@@ -1233,16 +1235,29 @@ export class PostgresPlatformStore implements PlatformStore {
     return result.rows[0]?.data;
   }
 
-  async saveIdempotencyRecord(record: IdempotencyRecord): Promise<void> {
+  async reserveIdempotencyRecord(record: PendingIdempotencyRecord): Promise<IdempotencyRecord | undefined> {
     await this.ensureReady();
     const createdAt = safeDate(record.createdAt, new Date());
-    await this.pool.query(
+    const result = await this.pool.query(
       `INSERT INTO oars_idempotency_records (id, tenant_id, subject, endpoint, idem_key, created_at, data)
        VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)
        ON CONFLICT (tenant_id, subject, endpoint, idem_key)
        DO NOTHING`,
       [record.id, record.tenantId, record.subject, record.endpoint, record.key, createdAt, JSON.stringify(record)]
     );
+    if (result.rowCount === 1) return undefined;
+    const previous = await this.getIdempotencyRecord(record.tenantId, record.subject, record.endpoint, record.key);
+    if (!previous) throw new Error("Idempotency reservation expired while reading the prior request.");
+    return previous;
+  }
+
+  async completeIdempotencyRecord(record: CompletedIdempotencyRecord): Promise<void> {
+    await this.ensureReady();
+    const result = await this.pool.query(
+      "UPDATE oars_idempotency_records SET data=$1::jsonb WHERE id=$2 AND data->>'state'='pending'",
+      [JSON.stringify(record), record.id]
+    );
+    if (result.rowCount !== 1) throw new Error("Idempotency reservation expired or was already completed.");
   }
 
   async pruneIdempotencyRecords(olderThanIso: string): Promise<number> {
