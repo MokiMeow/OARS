@@ -79,7 +79,7 @@ export class FileExecutionBackplane implements ExecutionBackplane {
   private readonly maxAttempts: number;
 
   constructor(
-    private readonly filePath: string,
+    readonly filePath: string,
     options?: { lockTimeoutSeconds?: number | undefined; maxAttempts?: number | undefined }
   ) {
     this.lockTimeoutSeconds = options?.lockTimeoutSeconds ?? 60;

@@ -20,6 +20,7 @@ export interface BackupManagedFileSpec {
   id: string;
   path: string;
   required?: boolean | undefined;
+  restoreExact?: boolean | undefined;
 }
 
 export interface BackupManifestFile {
@@ -184,7 +185,8 @@ export class BackupRecoveryService {
     this.managedFiles = options.managedFiles.map((file) => ({
       id: file.id,
       path: file.path,
-      required: file.required ?? false
+      required: file.required ?? false,
+      restoreExact: file.restoreExact ?? false
     }));
     this.backupRootPath = options.backupRootPath ?? process.env.OARS_BACKUP_ROOT_PATH ?? "data/backups";
     this.drillReportsPath = options.drillReportsPath ?? process.env.OARS_DR_DRILL_REPORTS_PATH ?? "data/dr-drill-reports";
@@ -212,7 +214,7 @@ export class BackupRecoveryService {
 
     const files: BackupManifestFile[] = [];
     for (const file of this.managedFiles) {
-      if (!existsSync(file.path)) {
+      if (statSync(file.path, { throwIfNoEntry: false }) === undefined) {
         files.push({
           id: file.id,
           sourcePath: file.path,
@@ -286,20 +288,29 @@ export class BackupRecoveryService {
     this.requireFileStorage();
     const backupPath = this.resolveBackupPath(backupId);
     const manifest = this.readManifest(backupPath);
-    const destinations = new Map(this.managedFiles.map((file) => [file.id, file.path]));
+    const pruneMissingFiles = options?.pruneMissingFiles ?? false;
+    const configuredFiles = new Map(this.managedFiles.map((file) => [file.id, file]));
     const seen = new Set<string>();
     const restorePlan = manifest.files.map((file) => {
-      const destination = destinations.get(file.id);
-      if (!destination || seen.has(file.id)) {
+      const configured = configuredFiles.get(file.id);
+      if (!configured?.path || seen.has(file.id)) {
         throw new Error(`Backup file ${file.id} does not map to one configured restore destination.`);
       }
       seen.add(file.id);
       const artifactPath = file.exists ? resolveRestoreArtifact(backupPath, file) : null;
       if (artifactPath !== null) readVerifiedArtifact(artifactPath, file);
-      return { file, destination, artifactPath };
+      if (configured.restoreExact && artifactPath === null && !pruneMissingFiles &&
+          lstatSync(configured.path, { throwIfNoEntry: false }) !== undefined) {
+        throw new BackupUnavailableError(`The backup records an empty ${file.id}. Set pruneMissingFiles to remove the existing file.`);
+      }
+      return { file, destination: configured.path, artifactPath };
     });
+    for (const configured of this.managedFiles) {
+      if (configured.restoreExact && !seen.has(configured.id)) {
+        throw new BackupUnavailableError(`The backup lacks the inventory entry for ${configured.id}.`);
+      }
+    }
     const createPreRestoreSnapshot = options?.createPreRestoreSnapshot ?? true;
-    const pruneMissingFiles = options?.pruneMissingFiles ?? false;
     const preRestoreBackupId = createPreRestoreSnapshot
       ? this.createBackup(restoredBy, `pre_restore_snapshot:${backupId}`).backupId
       : null;

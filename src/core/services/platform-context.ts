@@ -28,7 +28,7 @@ import { TenantAdminService } from "./tenant-admin-service.js";
 import { VaultSecretService } from "./vault-secret-service.js";
 import { ConnectorRegistry } from "../connectors/registry.js";
 import type { AuthServiceOptions } from "./auth-service.js";
-import { createExecutionBackplaneFromEnv, PostgresExecutionBackplane, type ExecutionBackplane } from "../backplane/execution-backplane.js";
+import { createExecutionBackplaneFromEnv, FileExecutionBackplane, PostgresExecutionBackplane, type ExecutionBackplane } from "../backplane/execution-backplane.js";
 import { dirname } from "node:path";
 
 export interface PlatformContext {
@@ -133,7 +133,10 @@ export function createPlatformContext(options?: PlatformContextOptions): Platfor
         id: "siem_retry_queue",
         path: siemRetryQueuePath,
         required: false
-      }
+      },
+      ...(executionBackplane instanceof FileExecutionBackplane
+        ? [{ id: "execution_queue", path: executionBackplane.filePath, restoreExact: true }]
+        : [])
     ],
     backupRootPath: options?.backupRootPath,
     drillReportsPath: options?.drillReportsPath,

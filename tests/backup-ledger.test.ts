@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach } from "vitest";
+import { describe, expect, it, afterEach, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -207,6 +207,75 @@ describe("BackupRecoveryService", () => {
     expect(readFileSync(state, "utf8")).toBe('{"version":2}');
     expect(readFileSync(summary, "utf8")).toBe('{"entries":2}');
     expect(recovery.listBackups()).toHaveLength(1);
+  });
+
+  it("restores the file queue and distinguishes empty and legacy inventories", async () => {
+    ensureDir(testDataDir);
+    const backupRootPath = join(testDataDir, "backups");
+    const donorState = join(testDataDir, "donor-state.json");
+    const donorQueue = join(testDataDir, "donor-jobs.json");
+    const targetState = join(testDataDir, "target-state.json");
+    const targetQueue = join(testDataDir, "target-jobs.json");
+    const donorSnapshot = '{"actions":[]}';
+    const targetSnapshot = '{"policies":[]}';
+    function context(state: string, queue: string, mode: "inline" | "queue") {
+      vi.stubEnv("OARS_BACKPLANE_MODE", mode);
+      vi.stubEnv("OARS_BACKPLANE_DRIVER", "file");
+      vi.stubEnv("OARS_BACKPLANE_FILE_PATH", queue);
+      return createPlatformContext({
+        storeMode: "file",
+        dataFilePath: state,
+        backupRootPath,
+        keyFilePath: join(testDataDir, "fixture-keys.json"),
+        ledgerFilePath: join(testDataDir, "fixture-ledger.ndjson"),
+        vaultFilePath: join(testDataDir, "fixture-vault.json"),
+        siemOptions: { autoStartRetry: false, queueFilePath: join(testDataDir, "fixture-siem.json") }
+      });
+    }
+
+    try {
+      writeFileSync(donorState, donorSnapshot);
+      writeFileSync(targetState, targetSnapshot);
+      const legacy = context(donorState, donorQueue, "inline").backupRecoveryService.createBackup("fixture");
+      const donor = context(donorState, donorQueue, "queue");
+      const empty = donor.backupRecoveryService.createBackup("fixture");
+      expect(empty.files.find((file) => file.id === "execution_queue")).toMatchObject({ exists: false });
+      expect(empty.missingRequiredFileIds).toEqual([]);
+
+      const originalJob = await donor.executionBackplane!.enqueue({ tenantId: "fixture", actionId: "original", requestId: "original" });
+      const originalQueue = readFileSync(donorQueue);
+      const archived = donor.backupRecoveryService.createBackup("fixture");
+      expect(archived.files.find((file) => file.id === "execution_queue")).toMatchObject({ sourcePath: donorQueue, exists: true });
+
+      const target = context(targetState, targetQueue, "queue");
+      await target.executionBackplane!.enqueue({ tenantId: "fixture", actionId: "later", requestId: "later" });
+      const targetQueueBefore = readFileSync(targetQueue);
+      expect(() => target.backupRecoveryService.restoreBackup(legacy.backupId, "fixture"))
+        .toThrow(/inventory entry.*execution_queue/);
+      expect(() => target.backupRecoveryService.restoreBackup(empty.backupId, "fixture"))
+        .toThrow(/empty.*execution_queue.*pruneMissingFiles/);
+      expect(readFileSync(targetState, "utf8")).toBe(targetSnapshot);
+      expect(readFileSync(targetQueue)).toEqual(targetQueueBefore);
+
+      expect(target.backupRecoveryService.restoreBackup(archived.backupId, "fixture").restoredFileIds)
+        .toContain("execution_queue");
+      expect(readFileSync(targetState, "utf8")).toBe(donorSnapshot);
+      expect(readFileSync(targetQueue)).toEqual(originalQueue);
+      const restarted = context(targetState, targetQueue, "queue");
+      const jobs = await restarted.executionBackplane!.claim("fixture-worker", 5);
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]).toMatchObject({ id: originalJob.id, tenantId: "fixture", actionId: "original" });
+      expect(readFileSync(donorQueue)).toEqual(originalQueue);
+
+      const pruned = restarted.backupRecoveryService.restoreBackup(empty.backupId, "fixture", undefined, { pruneMissingFiles: true });
+      expect(pruned.deletedMissingFileIds).toContain("execution_queue");
+      const cleared = context(targetState, targetQueue, "queue");
+      expect(await cleared.executionBackplane!.claim("fixture-worker", 5)).toEqual([]);
+      expect(cleared.backupRecoveryService.restoreBackup(empty.backupId, "fixture").skippedMissingFileIds)
+        .toContain("execution_queue");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

@@ -46,6 +46,9 @@ and ledger files.
 - Admin operator with access to backup APIs and scripts.
 - Current production snapshot and immutable evidence retention policy reviewed.
 - Maintenance window approved for restore rehearsal.
+- Stop the API and worker writers before taking or restoring a file backup
+  that must contain a consistent snapshot of both the platform and queue.
+  Run the backup and restore scripts during that maintenance window.
 
 ## Steps
 
@@ -73,6 +76,11 @@ and ledger files.
   The current configuration maps each artifact ID to its destination.
   Keep the selected archive and destination directory stable during the
   maintenance window. File replacement is atomic per destination.
+- A file-queue backup records `execution_queue` at the configured queue path.
+  A backup created without that inventory entry cannot restore into a file
+  queue deployment. If the backup records an empty queue and the target has
+  a queue file, create and inspect a checkpoint of the current state before
+  setting `pruneMissingFiles` to restore the recorded absence.
 
 ## Verification
 
