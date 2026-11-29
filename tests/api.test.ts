@@ -8,6 +8,8 @@ import { buildServer } from "../src/api/server.js";
 import { JwksService } from "../src/core/services/jwks-service.js";
 import { createPlatformContext } from "../src/core/services/platform-context.js";
 import { createId } from "../src/lib/id.js";
+import { canonicalStringify } from "../src/lib/canonical-json.js";
+import { sha256Hex } from "../src/lib/hash.js";
 import type { PlatformContextOptions } from "../src/core/services/platform-context.js";
 
 const adminAuthHeader = {
@@ -2584,7 +2586,7 @@ describe("OARS API", () => {
   });
 
   it("generates signed evidence bundles and verifies tamper detection", async () => {
-    const { app, dataFilePath, keyFilePath } = createTestServer();
+    const { app, context, dataFilePath, keyFilePath } = createTestServer();
     try {
       const actionResponse = await app.inject({
         method: "POST",
@@ -2619,6 +2621,8 @@ describe("OARS API", () => {
       expect(exportResponse.statusCode).toBe(200);
       const bundle = exportResponse.json();
       expect(bundle.bundleId).toBeTruthy();
+      expect(bundle.schemaVersion).toBe(2);
+      expect(bundle.summary.actionCount).toBe(1);
       expect(bundle.integrity.bundleHash).toBeTruthy();
       expect(bundle.integrity.signature).toBeTruthy();
       expect(bundle.artifactHashes.length).toBe(bundle.summary.receiptCount);
@@ -2635,6 +2639,7 @@ describe("OARS API", () => {
       const verification = verifyResponse.json();
       expect(verification.isHashValid).toBe(true);
       expect(verification.isSignatureValid).toBe(true);
+      expect(verification.scope).toBe("full_manifest");
 
       const tampered = JSON.parse(JSON.stringify(bundle)) as Record<string, unknown>;
       const tamperedSummary = tampered.summary as Record<string, unknown>;
@@ -2652,6 +2657,32 @@ describe("OARS API", () => {
       const tamperedVerification = verifyTampered.json();
       expect(tamperedVerification.isHashValid).toBe(false);
       expect(tamperedVerification.isSignatureValid).toBe(false);
+
+      const verify = (candidate: unknown) => app.inject({
+        method: "POST", url: "/v1/evidence/exports/verify", headers: adminAuthHeader, payload: { bundle: candidate }
+      });
+      const withChangedArtifact = { ...bundle, artifacts: [{ ...bundle.artifacts[0], actionId: "unrelated" }, ...bundle.artifacts.slice(1)] };
+      expect((await verify(withChangedArtifact)).json()).toMatchObject({ isHashValid: false, isSignatureValid: false });
+      const withChangedRange = { ...bundle, range: { ...bundle.range, dateFrom: "2020-01-01T00:00:00Z" } };
+      expect((await verify(withChangedRange)).json()).toMatchObject({ isHashValid: false, isSignatureValid: false });
+      expect((await verify({ ...bundle, artifacts: [{}] })).statusCode).toBe(400);
+
+      const { schemaVersion: _version, range: _range, artifacts, integrity: _integrity, ...legacyManifest } = bundle;
+      const legacyHash = sha256Hex(canonicalStringify(legacyManifest));
+      const legacySigning = context.signingKeyService.sign(bundle.tenantId, legacyHash);
+      const legacy = { ...legacyManifest, artifacts, integrity: { bundleHash: legacyHash, signature: legacySigning.signature, signingKeyId: legacySigning.keyId, signatureAlg: "Ed25519" } };
+      expect((await verify(legacy)).json()).toMatchObject({ isHashValid: true, isSignatureValid: true, scope: "receipt_hashes_only" });
+      const unrelatedSigning = context.signingKeyService.sign("tenant_bravo", legacyHash);
+      const wrongSigner = { ...legacy, integrity: { ...legacy.integrity, signature: unrelatedSigning.signature, signingKeyId: unrelatedSigning.keyId } };
+      expect((await verify(wrongSigner)).json()).toMatchObject({ isHashValid: true, isSignatureValid: false });
+
+      const exportRange = (dateFrom: string, dateTo: string) => app.inject({
+        method: "POST", url: "/v1/evidence/exports", headers: adminAuthHeader,
+        payload: { tenantId: "tenant_alpha", framework: "soc2", dateFrom, dateTo }
+      });
+      expect((await exportRange("2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z")).json())
+        .toMatchObject({ summary: { actionCount: 0, receiptCount: 0 } });
+      expect((await exportRange("2020-01-02T00:00:00Z", "2020-01-01T00:00:00Z")).statusCode).toBe(400);
     } finally {
       await app.close();
       cleanup([dataFilePath, keyFilePath]);

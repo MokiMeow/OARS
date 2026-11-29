@@ -105,8 +105,8 @@ export class SigningKeyService {
     return key;
   }
 
-  getPublicKey(keyId: string): string | null {
-    const key = this.state.keys.find((entry) => entry.keyId === keyId);
+  getPublicKey(keyId: string, tenantId?: string): string | null {
+    const key = this.state.keys.find((entry) => entry.keyId === keyId && (tenantId === undefined || entry.tenantId === tenantId));
     return key?.publicKeyPem ?? null;
   }
 
@@ -121,8 +121,8 @@ export class SigningKeyService {
     };
   }
 
-  verify(data: string, signatureBase64: string, keyId: string): boolean {
-    const publicKeyPem = this.getPublicKey(keyId);
+  verify(data: string, signatureBase64: string, keyId: string, tenantId?: string): boolean {
+    const publicKeyPem = this.getPublicKey(keyId, tenantId);
     if (!publicKeyPem) {
       return false;
     }

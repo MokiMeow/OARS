@@ -208,17 +208,22 @@ Policy rule matching supports:
 
 ### Evidence Export
 
-`POST /evidence/exports`
+`POST /v1/evidence/exports`
 
 Request includes:
 
 - framework (`eu_ai_act`, `iso_42001`, `soc2`)
-- scope (tenant/system/time window)
-- export format
+- `tenantId` and the inclusive UTC window `dateFrom` through `dateTo`
 
 Evidence bundle verification:
 
-- `POST /evidence/exports/verify`
+- `POST /v1/evidence/exports/verify` accepts `{ "bundle": ... }`.
+- New exports use `schemaVersion: 2`. The tenant key signs the hash of the
+  canonical bundle manifest, including the requested range, each receipt
+  summary, and the number of distinct actions represented in the range.
+- Verification reports `scope: "full_manifest"` for version 2. Legacy
+  exports remain verifiable with `scope: "receipt_hashes_only"`. For those
+  files, consult the original receipts for authenticated artifact details.
 
 Evidence graph APIs:
 
