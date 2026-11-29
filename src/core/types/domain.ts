@@ -237,17 +237,30 @@ export interface AlertRoutingRuleRecord {
   updatedBy: string;
 }
 
-export interface IdempotencyRecord {
+interface IdempotencyRequest {
   id: string;
   key: string;
   tenantId: string;
   subject: string;
   endpoint: string;
   requestHash: string;
-  responseStatus: number;
-  responseBody: Record<string, unknown>;
   createdAt: string;
 }
+
+export interface PendingIdempotencyRecord extends IdempotencyRequest {
+  state: "pending";
+  actionId: string;
+  responseStatus: 409;
+  responseBody: Record<string, unknown>;
+}
+
+export interface CompletedIdempotencyRecord extends IdempotencyRequest {
+  state?: "completed";
+  responseStatus: number;
+  responseBody: Record<string, unknown>;
+}
+
+export type IdempotencyRecord = PendingIdempotencyRecord | CompletedIdempotencyRecord;
 
 export interface PolicyRule {
   id: string;

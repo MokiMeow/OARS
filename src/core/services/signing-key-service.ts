@@ -1,6 +1,6 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { withFileWriteLock, writeJsonAtomically } from "../../lib/atomic-file.js";
 import { createId } from "../../lib/id.js";
 import { nowIso } from "../../lib/time.js";
 
@@ -18,23 +18,27 @@ interface KeyState {
   keys: TenantKeyMaterial[];
 }
 
-const defaultState: KeyState = {
-  keys: []
-};
-
 export class SigningKeyService {
-  private state: KeyState;
+  private readonly filePath: string;
 
-  constructor(private readonly filePath: string) {
-    this.state = this.load();
+  constructor(filePath: string) {
+    try {
+      this.filePath = realpathSync(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      this.filePath = filePath;
+    }
+    this.load();
   }
 
   private load(): KeyState {
-    if (!existsSync(this.filePath)) {
-      return structuredClone(defaultState);
+    let raw: string;
+    try {
+      raw = readFileSync(this.filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { keys: [] };
+      throw error;
     }
-
-    const raw = readFileSync(this.filePath, "utf8");
     const parsed = JSON.parse(raw) as Partial<KeyState>;
     const loaded = parsed.keys ?? [];
     const byTenant = new Map<string, TenantKeyMaterial[]>();
@@ -75,38 +79,22 @@ export class SigningKeyService {
     };
   }
 
-  private persist(): void {
-    const folder = dirname(this.filePath);
-    if (!existsSync(folder)) {
-      mkdirSync(folder, { recursive: true });
-    }
-    writeFileSync(this.filePath, JSON.stringify(this.state, null, 2), "utf8");
-  }
-
   getOrCreateTenantKey(tenantId: string): TenantKeyMaterial {
-    const existing = this.state.keys.find((key) => key.tenantId === tenantId && key.status === "active");
-    if (existing) {
-      return existing;
-    }
-
-    const generated = generateKeyPairSync("ed25519");
-    const key: TenantKeyMaterial = {
-      tenantId,
-      keyId: createId("key"),
-      privateKeyPem: generated.privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
-      publicKeyPem: generated.publicKey.export({ format: "pem", type: "spki" }).toString(),
-      status: "active",
-      createdAt: nowIso(),
-      rotatedAt: null
-    };
-
-    this.state.keys.push(key);
-    this.persist();
-    return key;
+    const existing = this.load().keys.find((key) => key.tenantId === tenantId && key.status === "active");
+    if (existing) return existing;
+    return withFileWriteLock(this.filePath, "Signing key store", () => {
+      const state = this.load();
+      const active = state.keys.find((key) => key.tenantId === tenantId && key.status === "active");
+      if (active) return active;
+      const key = this.generateKey(tenantId, nowIso());
+      state.keys.push(key);
+      writeJsonAtomically(this.filePath, state);
+      return key;
+    });
   }
 
-  getPublicKey(keyId: string): string | null {
-    const key = this.state.keys.find((entry) => entry.keyId === keyId);
+  getPublicKey(keyId: string, tenantId?: string): string | null {
+    const key = this.load().keys.find((entry) => entry.keyId === keyId && (tenantId === undefined || entry.tenantId === tenantId));
     return key?.publicKeyPem ?? null;
   }
 
@@ -121,8 +109,8 @@ export class SigningKeyService {
     };
   }
 
-  verify(data: string, signatureBase64: string, keyId: string): boolean {
-    const publicKeyPem = this.getPublicKey(keyId);
+  verify(data: string, signatureBase64: string, keyId: string, tenantId?: string): boolean {
+    const publicKeyPem = this.getPublicKey(keyId, tenantId);
     if (!publicKeyPem) {
       return false;
     }
@@ -137,29 +125,31 @@ export class SigningKeyService {
     previousActiveKeyId: string | null;
     rotatedAt: string;
   } {
-    const rotatedAt = nowIso();
-    const existingActive = this.state.keys.find((key) => key.tenantId === tenantId && key.status === "active");
-    if (existingActive) {
-      existingActive.status = "retiring";
-      existingActive.rotatedAt = rotatedAt;
-    }
+    return withFileWriteLock(this.filePath, "Signing key store", () => {
+      const state = this.load();
+      const rotatedAt = nowIso();
+      const existingActive = state.keys.find((key) => key.tenantId === tenantId && key.status === "active");
+      if (existingActive) {
+        existingActive.status = "retiring";
+        existingActive.rotatedAt = rotatedAt;
+      }
+      const next = this.generateKey(tenantId, rotatedAt);
+      state.keys.push(next);
+      writeJsonAtomically(this.filePath, state);
+      return { newKeyId: next.keyId, previousActiveKeyId: existingActive?.keyId ?? null, rotatedAt };
+    });
+  }
 
+  private generateKey(tenantId: string, createdAt: string): TenantKeyMaterial {
     const generated = generateKeyPairSync("ed25519");
-    const next: TenantKeyMaterial = {
+    return {
       tenantId,
       keyId: createId("key"),
       privateKeyPem: generated.privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
       publicKeyPem: generated.publicKey.export({ format: "pem", type: "spki" }).toString(),
       status: "active",
-      createdAt: rotatedAt,
+      createdAt,
       rotatedAt: null
-    };
-    this.state.keys.push(next);
-    this.persist();
-    return {
-      newKeyId: next.keyId,
-      previousActiveKeyId: existingActive?.keyId ?? null,
-      rotatedAt
     };
   }
 
@@ -170,7 +160,7 @@ export class SigningKeyService {
     createdAt: string;
     rotatedAt: string | null;
   }> {
-    return this.state.keys
+    return this.load().keys
       .filter((key) => key.tenantId === tenantId)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .map((key) => ({
@@ -190,7 +180,7 @@ export class SigningKeyService {
     rotatedAt: string | null;
     publicKeyPem: string;
   }> {
-    return this.state.keys
+    return this.load().keys
       .filter((key) => key.tenantId === tenantId)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .map((key) => ({

@@ -1,15 +1,16 @@
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync
 } from "node:fs";
 import { dirname, extname, join, resolve, sep } from "node:path";
+import { writeFileAtomically } from "../../lib/atomic-file.js";
 import { sha256Hex } from "../../lib/hash.js";
 import { createId } from "../../lib/id.js";
 import { nowIso } from "../../lib/time.js";
@@ -19,6 +20,7 @@ export interface BackupManagedFileSpec {
   id: string;
   path: string;
   required?: boolean | undefined;
+  restoreExact?: boolean | undefined;
 }
 
 export interface BackupManifestFile {
@@ -83,17 +85,46 @@ export interface DisasterRecoveryDrillReport {
 
 interface BackupRecoveryServiceOptions {
   managedFiles: BackupManagedFileSpec[];
+  databaseBacked?: boolean | undefined;
   backupRootPath?: string | undefined;
   drillReportsPath?: string | undefined;
   drillWorkspacePath?: string | undefined;
 }
 
-function checksumForUtf8File(filePath: string): { sha256: string; sizeBytes: number } {
-  const raw = readFileSync(filePath, "utf8");
+const DATABASE_BACKUP_REASON = "File backup, restore and drill operations are unavailable with PostgreSQL storage. Use a database-native recovery procedure.";
+
+class BackupUnavailableError extends Error {
+  readonly statusCode = 409;
+}
+
+function checksumForFile(filePath: string): { sha256: string; sizeBytes: number } {
+  const raw = readFileSync(filePath);
   return {
     sha256: sha256Hex(raw),
-    sizeBytes: Buffer.byteLength(raw, "utf8")
+    sizeBytes: raw.length
   };
+}
+
+function resolveRestoreArtifact(backupPath: string, file: BackupManifestFile): string {
+  const [folder, name, ...remaining] = file.relativePath?.replaceAll("\\", "/").split("/") ?? [];
+  if (folder !== "artifacts" || !name?.startsWith(`${file.id}.`) || name.includes(":") || remaining.length > 0) {
+    throw new Error(`Invalid backup artifact location for file ${file.id}.`);
+  }
+  const directory = join(backupPath, "artifacts");
+  const artifactPath = join(directory, name);
+  if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() ||
+      !lstatSync(artifactPath, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(`Backup artifact missing or unreadable for file ${file.id}.`);
+  }
+  return artifactPath;
+}
+
+function readVerifiedArtifact(artifactPath: string, file: BackupManifestFile): Buffer {
+  const bytes = readFileSync(artifactPath);
+  if (bytes.length !== file.sizeBytes || sha256Hex(bytes) !== file.sha256) {
+    throw new Error(`Backup artifact checksum mismatch for file ${file.id}.`);
+  }
+  return bytes;
 }
 
 function normalizeBackupManifest(manifest: BackupManifest): BackupManifest {
@@ -144,15 +175,18 @@ function asErrorMessage(error: unknown): string {
 
 export class BackupRecoveryService {
   private readonly managedFiles: BackupManagedFileSpec[];
+  private readonly databaseBacked: boolean;
   private readonly backupRootPath: string;
   private readonly drillReportsPath: string;
   private readonly drillWorkspacePath: string;
 
   constructor(options: BackupRecoveryServiceOptions) {
+    this.databaseBacked = options.databaseBacked ?? false;
     this.managedFiles = options.managedFiles.map((file) => ({
       id: file.id,
       path: file.path,
-      required: file.required ?? false
+      required: file.required ?? false,
+      restoreExact: file.restoreExact ?? false
     }));
     this.backupRootPath = options.backupRootPath ?? process.env.OARS_BACKUP_ROOT_PATH ?? "data/backups";
     this.drillReportsPath = options.drillReportsPath ?? process.env.OARS_DR_DRILL_REPORTS_PATH ?? "data/dr-drill-reports";
@@ -173,13 +207,14 @@ export class BackupRecoveryService {
   }
 
   createBackup(createdBy: string, reason?: string): BackupCreateResult {
+    this.requireFileStorage();
     const backupId = createId("bkp");
     const backupPath = this.resolveBackupPath(backupId);
     ensureDirectory(backupPath);
 
     const files: BackupManifestFile[] = [];
     for (const file of this.managedFiles) {
-      if (!existsSync(file.path)) {
+      if (statSync(file.path, { throwIfNoEntry: false }) === undefined) {
         files.push({
           id: file.id,
           sourcePath: file.path,
@@ -197,7 +232,7 @@ export class BackupRecoveryService {
       const destinationPath = join(backupPath, relativePath);
       ensureDirectory(dirname(destinationPath));
       copyFileSync(file.path, destinationPath);
-      const checksum = checksumForUtf8File(destinationPath);
+      const checksum = checksumForFile(destinationPath);
       files.push({
         id: file.id,
         sourcePath: file.path,
@@ -250,10 +285,32 @@ export class BackupRecoveryService {
   }
 
   restoreBackup(backupId: string, restoredBy: string, reason?: string, options?: RestoreOptions): BackupRestoreResult {
+    this.requireFileStorage();
     const backupPath = this.resolveBackupPath(backupId);
     const manifest = this.readManifest(backupPath);
-    const createPreRestoreSnapshot = options?.createPreRestoreSnapshot ?? true;
     const pruneMissingFiles = options?.pruneMissingFiles ?? false;
+    const configuredFiles = new Map(this.managedFiles.map((file) => [file.id, file]));
+    const seen = new Set<string>();
+    const restorePlan = manifest.files.map((file) => {
+      const configured = configuredFiles.get(file.id);
+      if (!configured?.path || seen.has(file.id)) {
+        throw new Error(`Backup file ${file.id} does not map to one configured restore destination.`);
+      }
+      seen.add(file.id);
+      const artifactPath = file.exists ? resolveRestoreArtifact(backupPath, file) : null;
+      if (artifactPath !== null) readVerifiedArtifact(artifactPath, file);
+      if (configured.restoreExact && artifactPath === null && !pruneMissingFiles &&
+          lstatSync(configured.path, { throwIfNoEntry: false }) !== undefined) {
+        throw new BackupUnavailableError(`The backup records an empty ${file.id}. Set pruneMissingFiles to remove the existing file.`);
+      }
+      return { file, destination: configured.path, artifactPath };
+    });
+    for (const configured of this.managedFiles) {
+      if (configured.restoreExact && !seen.has(configured.id)) {
+        throw new BackupUnavailableError(`The backup lacks the inventory entry for ${configured.id}.`);
+      }
+    }
+    const createPreRestoreSnapshot = options?.createPreRestoreSnapshot ?? true;
     const preRestoreBackupId = createPreRestoreSnapshot
       ? this.createBackup(restoredBy, `pre_restore_snapshot:${backupId}`).backupId
       : null;
@@ -261,29 +318,24 @@ export class BackupRecoveryService {
     const restoredFileIds: string[] = [];
     const skippedMissingFileIds: string[] = [];
     const deletedMissingFileIds: string[] = [];
-    for (const file of manifest.files) {
-      if (!file.exists || !file.relativePath) {
+    for (const { file, destination, artifactPath } of restorePlan) {
+      if (artifactPath === null) {
         skippedMissingFileIds.push(file.id);
-        if (pruneMissingFiles && existsSync(file.sourcePath)) {
-          rmSync(file.sourcePath, { force: true });
-          deletedMissingFileIds.push(file.id);
-        }
         continue;
       }
-      const artifactPath = join(backupPath, file.relativePath);
-      if (!existsSync(artifactPath)) {
-        throw new Error(`Backup artifact missing for file ${file.id}.`);
-      }
-      const checksum = checksumForUtf8File(artifactPath);
-      if (checksum.sha256 !== file.sha256) {
-        throw new Error(`Backup artifact checksum mismatch for file ${file.id}.`);
-      }
-
-      ensureDirectory(dirname(file.sourcePath));
-      const tempPath = `${file.sourcePath}.restore-${createId("tmp")}.tmp`;
-      copyFileSync(artifactPath, tempPath);
-      renameSync(tempPath, file.sourcePath);
+      ensureDirectory(dirname(destination));
+      writeFileAtomically(destination, (fd) => {
+        writeFileSync(fd, readVerifiedArtifact(resolveRestoreArtifact(backupPath, file), file));
+      });
       restoredFileIds.push(file.id);
+    }
+    if (pruneMissingFiles) {
+      for (const { file, destination, artifactPath } of restorePlan) {
+        if (artifactPath === null && existsSync(destination)) {
+          rmSync(destination, { force: true });
+          deletedMissingFileIds.push(file.id);
+        }
+      }
     }
 
     return {
@@ -299,6 +351,7 @@ export class BackupRecoveryService {
   }
 
   runBackupRestoreDrill(triggeredBy: string, reason?: string): DisasterRecoveryDrillReport {
+    this.requireFileStorage();
     const drillId = createId("drill");
     const startedAt = nowIso();
     const checks: DisasterRecoveryDrillCheck[] = [];
@@ -342,8 +395,8 @@ export class BackupRecoveryService {
           checksumMismatchCount += 1;
           continue;
         }
-        const checksum = checksumForUtf8File(stagedPath);
-        if (checksum.sha256 !== file.sha256) {
+        const checksum = checksumForFile(stagedPath);
+        if (checksum.sha256 !== file.sha256 || checksum.sizeBytes !== file.sizeBytes) {
           checksumMismatchCount += 1;
         }
       }
@@ -470,6 +523,8 @@ export class BackupRecoveryService {
   }
 
   backupStorageStatus(): {
+    fileOperationsAvailable: boolean;
+    unavailableReason: string | null;
     backupRootPath: string;
     drillReportsPath: string;
     drillWorkspacePath: string;
@@ -482,6 +537,8 @@ export class BackupRecoveryService {
     const backups = this.listBackups(200);
     const drills = this.listDrillReports(200);
     return {
+      fileOperationsAvailable: !this.databaseBacked,
+      unavailableReason: this.databaseBacked ? DATABASE_BACKUP_REASON : null,
       backupRootPath: this.backupRootPath,
       drillReportsPath: this.drillReportsPath,
       drillWorkspacePath: this.drillWorkspacePath,
@@ -499,6 +556,10 @@ export class BackupRecoveryService {
     };
   }
 
+  private requireFileStorage(): void {
+    if (this.databaseBacked) throw new BackupUnavailableError(DATABASE_BACKUP_REASON);
+  }
+
   private persistManifest(backupPath: string, manifest: BackupManifest): void {
     const manifestPath = join(backupPath, "manifest.json");
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
@@ -511,21 +572,20 @@ export class BackupRecoveryService {
     }
     const raw = readFileSync(manifestPath, "utf8");
     const parsed = JSON.parse(raw) as Partial<BackupManifest>;
-    if (parsed.manifestVersion !== 1 || !parsed.backupId || !parsed.createdAt || !parsed.createdBy) {
+    if (parsed.manifestVersion !== 1 || !parsed.backupId || !parsed.createdAt || !parsed.createdBy ||
+        !Array.isArray(parsed.files)) {
       throw new Error("Malformed backup manifest.");
     }
 
-    const files = Array.isArray(parsed.files)
-      ? parsed.files.map((file) => ({
-          id: file.id ?? "",
-          sourcePath: file.sourcePath ?? "",
-          relativePath: file.relativePath ?? null,
-          required: file.required ?? false,
-          exists: file.exists ?? false,
-          sizeBytes: file.sizeBytes ?? 0,
-          sha256: file.sha256 ?? null
-        }))
-      : [];
+    const files = parsed.files.map((file) => ({
+      id: file.id ?? "",
+      sourcePath: file.sourcePath ?? "",
+      relativePath: file.relativePath ?? null,
+      required: file.required ?? false,
+      exists: file.exists ?? false,
+      sizeBytes: file.sizeBytes ?? 0,
+      sha256: file.sha256 ?? null
+    }));
     const manifest = normalizeBackupManifest({
       manifestVersion: 1,
       backupId: parsed.backupId,

@@ -14,6 +14,8 @@ import type {
   EvidenceGraphNodeRecord,
   EvidenceNodeType,
   IdempotencyRecord,
+  PendingIdempotencyRecord,
+  CompletedIdempotencyRecord,
   LedgerRetentionPolicyRecord,
   PolicyDocument,
   ScimGroupRecord,
@@ -433,36 +435,36 @@ const MIGRATIONS: Migration[] = [
 
 export class PostgresPlatformStore implements PlatformStore {
   private readonly pool: PgPool;
-  private readonly ready: Promise<void>;
+  private ready: Promise<void> | undefined;
   private readonly dataProtectionService: DataProtectionService;
 
   constructor(connectionString: string, dataProtectionService?: DataProtectionService) {
     this.pool = new Pool({ connectionString });
+    this.pool.on("error", () => {
+      console.warn("PostgreSQL platform store lost an idle connection.");
+    });
     this.dataProtectionService = dataProtectionService ?? new DataProtectionService();
-    this.ready = this.init();
   }
 
   async close(): Promise<void> {
-    await this.ready.catch(() => undefined);
+    await this.ready?.catch(() => undefined);
     await this.pool.end();
   }
 
   private async init(): Promise<void> {
-    await this.pool.query(
-      "CREATE TABLE IF NOT EXISTS oars_schema_migrations (id TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW());"
-    );
-
-    const appliedRows = await this.pool.query<{ id: string }>("SELECT id FROM oars_schema_migrations");
-    const applied = new Set(appliedRows.rows.map((row) => row.id));
-    const pending = MIGRATIONS.filter((migration) => !applied.has(migration.id));
-    if (pending.length === 0) {
-      return;
-    }
-
     const client = await this.pool.connect();
     try {
-      await client.query("BEGIN");
-      for (const migration of pending) {
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      // Bootstrap and the pending migration decision both belong under this
+      // database-scoped lock, including for the first API and worker startup.
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["oars.schema.migrations"]);
+      await client.query(
+        "CREATE TABLE IF NOT EXISTS oars_schema_migrations (id TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW());"
+      );
+      const appliedRows = await client.query<{ id: string }>("SELECT id FROM oars_schema_migrations");
+      const applied = new Set(appliedRows.rows.map((row) => row.id));
+      for (const migration of MIGRATIONS) {
+        if (applied.has(migration.id)) continue;
         for (const statement of migration.statements) {
           await client.query(statement);
         }
@@ -472,15 +474,16 @@ export class PostgresPlatformStore implements PlatformStore {
       }
       await client.query("COMMIT");
     } catch (error) {
-      await client.query("ROLLBACK");
+      await client.query("ROLLBACK").catch(() => undefined);
       throw error;
     } finally {
       client.release();
     }
   }
 
-  private async ensureReady(): Promise<void> {
-    await this.ready;
+  ensureReady(): Promise<void> {
+    this.ready ??= this.init();
+    return this.ready;
   }
 
   async getAction(actionId: string): Promise<ActionRecord | undefined> {
@@ -617,15 +620,13 @@ export class PostgresPlatformStore implements PlatformStore {
     return result.rows.map((row) => row.data);
   }
 
-  async savePolicy(policy: PolicyDocument): Promise<void> {
+  async insertPolicyDraft(policy: PolicyDocument & { status: "draft" }): Promise<void> {
     await this.ensureReady();
     const updatedAt = safeDate(policy.updatedAt, new Date());
     await this.pool.query(
       `INSERT INTO oars_policies (id, tenant_id, status, updated_at, data)
-       VALUES ($1,$2,$3,$4,$5::jsonb)
-       ON CONFLICT (id)
-       DO UPDATE SET tenant_id=EXCLUDED.tenant_id, status=EXCLUDED.status, updated_at=EXCLUDED.updated_at, data=EXCLUDED.data`,
-      [policy.id, policy.tenantId, policy.status, updatedAt, JSON.stringify(policy)]
+       VALUES ($1,$2,'draft',$3,$4::jsonb)`,
+      [policy.id, policy.tenantId, updatedAt, JSON.stringify({ ...policy, status: "draft" })]
     );
   }
 
@@ -643,10 +644,48 @@ export class PostgresPlatformStore implements PlatformStore {
     return result.rows.map((row) => row.data);
   }
 
+  async activatePolicy(policyId: string, tenantId: string, updatedAt: string, requireChange: boolean): Promise<{ policy: PolicyDocument; previousPublishedPolicyId: string | null }> {
+    await this.ensureReady();
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      // Lock the tenant even when it has no active policy to lock.
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('oars.policy.activation'), hashtext($1))", [tenantId]);
+      const { rows } = await client.query<PgJsonRow<PolicyDocument>>(
+        "SELECT data FROM oars_policies WHERE tenant_id=$1 AND (id=$2 OR status='published') ORDER BY updated_at DESC, id",
+        [tenantId, policyId]
+      );
+      const target = rows.find(({ data }) => data.id === policyId)?.data;
+      if (!target) throw new Error(`Policy not found: ${policyId}`);
+      const active = rows.find(({ data }) => data.status === "published")?.data;
+      if (requireChange && active?.id === policyId) throw new Error(`Policy is already published: ${policyId}`);
+
+      await client.query(
+        `UPDATE oars_policies
+         SET status='draft', updated_at=$3::text::timestamptz,
+             data=data || jsonb_build_object('status', 'draft', 'updatedAt', $3::text)
+         WHERE tenant_id=$1 AND id<>$2 AND status='published'`,
+        [tenantId, policyId, updatedAt]
+      );
+      const policy: PolicyDocument = { ...target, status: "published", updatedAt };
+      await client.query(
+        "UPDATE oars_policies SET status='published', updated_at=$3, data=$4::jsonb WHERE tenant_id=$1 AND id=$2",
+        [tenantId, policyId, updatedAt, JSON.stringify(policy)]
+      );
+      await client.query("COMMIT");
+      return { policy, previousPublishedPolicyId: active?.id ?? null };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async getPublishedPolicy(tenantId: string): Promise<PolicyDocument | undefined> {
     await this.ensureReady();
     const result = await this.pool.query<PgJsonRow<PolicyDocument>>(
-      "SELECT data FROM oars_policies WHERE tenant_id=$1 AND status='published' ORDER BY updated_at DESC LIMIT 1",
+      "SELECT data FROM oars_policies WHERE tenant_id=$1 AND status='published' ORDER BY updated_at DESC, id LIMIT 1",
       [tenantId]
     );
     return result.rows[0]?.data;
@@ -1197,16 +1236,29 @@ export class PostgresPlatformStore implements PlatformStore {
     return result.rows[0]?.data;
   }
 
-  async saveIdempotencyRecord(record: IdempotencyRecord): Promise<void> {
+  async reserveIdempotencyRecord(record: PendingIdempotencyRecord): Promise<IdempotencyRecord | undefined> {
     await this.ensureReady();
     const createdAt = safeDate(record.createdAt, new Date());
-    await this.pool.query(
+    const result = await this.pool.query(
       `INSERT INTO oars_idempotency_records (id, tenant_id, subject, endpoint, idem_key, created_at, data)
        VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)
        ON CONFLICT (tenant_id, subject, endpoint, idem_key)
        DO NOTHING`,
       [record.id, record.tenantId, record.subject, record.endpoint, record.key, createdAt, JSON.stringify(record)]
     );
+    if (result.rowCount === 1) return undefined;
+    const previous = await this.getIdempotencyRecord(record.tenantId, record.subject, record.endpoint, record.key);
+    if (!previous) throw new Error("Idempotency reservation expired while reading the prior request.");
+    return previous;
+  }
+
+  async completeIdempotencyRecord(record: CompletedIdempotencyRecord): Promise<void> {
+    await this.ensureReady();
+    const result = await this.pool.query(
+      "UPDATE oars_idempotency_records SET data=$1::jsonb WHERE id=$2 AND data->>'state'='pending'",
+      [JSON.stringify(record), record.id]
+    );
+    if (result.rowCount !== 1) throw new Error("Idempotency reservation expired or was already completed.");
   }
 
   async pruneIdempotencyRecords(olderThanIso: string): Promise<number> {

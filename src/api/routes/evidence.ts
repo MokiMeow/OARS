@@ -1,6 +1,5 @@
 import type { FastifyInstance } from "fastify";
 import type { PlatformContext } from "../../core/services/platform-context.js";
-import type { SignedEvidenceBundle } from "../../core/services/evidence-bundle-service.js";
 import {
   controlMappingsQuerySchema,
   evidenceExportSchema,
@@ -22,14 +21,11 @@ export function registerEvidenceRoutes(app: FastifyInstance, context: PlatformCo
       const receiptLists = await Promise.all(tenantActions.map((action) => context.store.listReceiptsByAction(action.id)));
       const receipts = receiptLists.flat();
 
-      const scopedReceipts = receipts.filter(
-        (receipt) => receipt.timestamp >= payload.dateFrom && receipt.timestamp <= payload.dateTo
-      );
       const bundle = await context.evidenceBundleService.createBundle({
         tenantId: payload.tenantId,
         framework: payload.framework,
-        actionCount: tenantActions.length,
-        receipts: scopedReceipts
+        range: { dateFrom: payload.dateFrom, dateTo: payload.dateTo },
+        receipts
       });
       await context.securityEventService.publish({
         tenantId: payload.tenantId,
@@ -51,8 +47,7 @@ export function registerEvidenceRoutes(app: FastifyInstance, context: PlatformCo
   app.post("/v1/evidence/exports/verify", async (request, reply) => {
     try {
       const claims = authenticate(context, request.headers as Record<string, unknown>, "evidence:read");
-      const payload = verifyEvidenceBundleSchema.parse(request.body);
-      const bundle = payload.bundle as unknown as SignedEvidenceBundle;
+      const { bundle } = verifyEvidenceBundleSchema.parse(request.body);
       requireTenantAccess(context, claims, bundle.tenantId);
       return reply.send(context.evidenceBundleService.verifyBundle(bundle));
     } catch (error) {

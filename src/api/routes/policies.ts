@@ -1,8 +1,41 @@
 import type { FastifyInstance } from "fastify";
+import type { z } from "zod";
 import type { PlatformContext } from "../../core/services/platform-context.js";
-import { createPolicySchema, simulatePolicySchema } from "../../core/types/schemas.js";
+import { comparePoliciesSchema, createPolicySchema, simulatePolicySchema } from "../../core/types/schemas.js";
+import type { ActionRecord } from "../../core/types/domain.js";
 import { createId } from "../../lib/id.js";
 import { authenticate, handleError, requestIdFromHeaders, requireRole, requireTenantAccess } from "../http.js";
+
+function simulatedAction(
+  payload: Omit<z.output<typeof simulatePolicySchema>, "policyId">,
+  fallbackTime: string
+): ActionRecord {
+  const requestedAt = payload.context?.requestedAt ?? fallbackTime;
+  return {
+    id: createId("sim_act"),
+    tenantId: payload.tenantId,
+    state: "requested",
+    actor: {
+      userId: payload.userId ?? null,
+      agentId: payload.agentId,
+      serviceId: "oars-policy-simulator",
+      delegationChain: [payload.userId ?? "system", payload.agentId, "oars-policy-simulator"]
+    },
+    context: { ...payload.context, requestedAt },
+    resource: payload.resource,
+    input: payload.input,
+    approvalId: null,
+    policyDecision: null,
+    policySetId: null,
+    policyVersion: null,
+    policyRuleIds: [],
+    policyRationale: null,
+    lastError: null,
+    createdAt: requestedAt,
+    updatedAt: requestedAt,
+    receiptIds: []
+  };
+}
 
 export function registerPolicyRoutes(app: FastifyInstance, context: PlatformContext): void {
   app.post("/v1/policies", async (request, reply) => {
@@ -34,37 +67,10 @@ export function registerPolicyRoutes(app: FastifyInstance, context: PlatformCont
       const payload = simulatePolicySchema.parse(request.body);
       requireTenantAccess(context, claims, payload.tenantId);
 
-      const requestedAt = payload.context?.requestedAt ?? new Date().toISOString();
-      const simulatedAction = {
-        id: createId("sim_act"),
-        tenantId: payload.tenantId,
-        state: "requested" as const,
-        actor: {
-          userId: payload.userId ?? null,
-          agentId: payload.agentId,
-          serviceId: "oars-policy-simulator",
-          delegationChain: [payload.userId ?? "system", payload.agentId, "oars-policy-simulator"]
-        },
-        context: {
-          ...payload.context,
-          requestedAt
-        },
-        resource: payload.resource,
-        input: payload.input,
-        approvalId: null,
-        policyDecision: null,
-        policySetId: null,
-        policyVersion: null,
-        policyRuleIds: [],
-        policyRationale: null,
-        lastError: null,
-        createdAt: requestedAt,
-        updatedAt: requestedAt,
-        receiptIds: []
-      };
+      const action = simulatedAction(payload, new Date().toISOString());
       const risk = context.riskService.evaluate(payload.resource);
       const evaluation = await context.policyService.evaluate(
-        simulatedAction,
+        action,
         risk,
         payload.policyId ? { policyId: payload.policyId } : undefined
       );
@@ -79,6 +85,26 @@ export function registerPolicyRoutes(app: FastifyInstance, context: PlatformCont
         ruleIds: evaluation.ruleIds,
         risk
       });
+    } catch (error) {
+      return handleError(error, reply, requestIdFromHeaders(request.headers as Record<string, unknown>));
+    }
+  });
+
+  app.post("/v1/policies/compare", async (request, reply) => {
+    try {
+      const claims = authenticate(context, request.headers as Record<string, unknown>, "policies:read");
+      const { tenantId, candidatePolicyId, cases } = comparePoliciesSchema.parse(request.body);
+      requireTenantAccess(context, claims, tenantId);
+      const candidate = await context.policyService.getPolicy(candidatePolicyId);
+      if (!candidate || candidate.tenantId !== tenantId) {
+        return reply.status(404).send({ error: { code: "not_found", message: "Candidate policy not found." } });
+      }
+      const requestedAt = new Date().toISOString();
+      return reply.send(await context.policyService.comparePolicies(tenantId, candidate, cases.map((item) => ({
+        caseId: item.caseId,
+        action: simulatedAction({ ...item, tenantId }, requestedAt),
+        risk: context.riskService.evaluate(item.resource)
+      }))));
     } catch (error) {
       return handleError(error, reply, requestIdFromHeaders(request.headers as Record<string, unknown>));
     }

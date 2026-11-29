@@ -146,6 +146,16 @@ export const simulatePolicySchema = z.object({
   input: z.record(z.string(), z.unknown()).default({})
 });
 
+export const comparePoliciesSchema = z.strictObject({
+  tenantId: z.string().min(1),
+  candidatePolicyId: z.string().min(1),
+  cases: z.array(simulatePolicySchema.omit({ tenantId: true, policyId: true }).strict()
+    .extend({ caseId: z.string().min(1).max(80) })).min(1).max(50)
+}).refine(({ cases }) => new Set(cases.map(({ caseId }) => caseId)).size === cases.length, {
+  path: ["cases"],
+  message: "Case IDs must be unique."
+});
+
 export const verifyReceiptSchema = z
   .preprocess((input) => {
     if (!input || typeof input !== "object" || Array.isArray(input)) {
@@ -196,11 +206,17 @@ export const verifyReceiptSchema = z
     message: "Either receiptId or receipt must be provided."
   });
 
-export const evidenceExportSchema = z.object({
-  tenantId: z.string().min(1),
-  framework: z.enum(["eu_ai_act", "iso_42001", "soc2"]),
+const evidenceDateRangeSchema = z.strictObject({
   dateFrom: z.string().datetime(),
   dateTo: z.string().datetime()
+}).refine(({ dateFrom, dateTo }) => Date.parse(dateFrom) <= Date.parse(dateTo), {
+  path: ["dateTo"],
+  message: "dateTo must be on or after dateFrom."
+});
+
+export const evidenceExportSchema = evidenceDateRangeSchema.safeExtend({
+  tenantId: z.string().min(1),
+  framework: z.enum(["eu_ai_act", "iso_42001", "soc2"])
 });
 
 export const upsertTenantMemberSchema = z.object({
@@ -367,8 +383,40 @@ export const scanCoverageSchema = z.object({
   framework: frameworkSchema
 });
 
-export const verifyEvidenceBundleSchema = z.object({
-  bundle: z.record(z.string(), z.unknown())
+const sha256HexSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const bundleSchema = z.strictObject({
+  bundleId: z.string().min(1),
+  tenantId: z.string().min(1),
+  framework: frameworkSchema,
+  generatedAt: z.iso.datetime(),
+  summary: z.strictObject({
+    actionCount: z.number().int().nonnegative(),
+    receiptCount: z.number().int().nonnegative()
+  }),
+  artifactHashes: z.array(sha256HexSchema),
+  artifacts: z.array(z.strictObject({
+    receiptId: z.string().min(1),
+    type: z.string().min(1),
+    actionId: z.string().min(1),
+    timestamp: z.iso.datetime(),
+    decision: z.enum(["allow", "deny", "approve", "quarantine"]),
+    receiptHash: sha256HexSchema
+  })),
+  integrity: z.strictObject({
+    bundleHash: sha256HexSchema,
+    signature: z.base64().length(88),
+    signingKeyId: z.string().min(1),
+    signatureAlg: z.literal("Ed25519")
+  })
+});
+
+export const signedEvidenceBundleSchema = z.union([
+  bundleSchema,
+  bundleSchema.extend({ schemaVersion: z.literal(2), range: evidenceDateRangeSchema })
+]);
+
+export const verifyEvidenceBundleSchema = z.strictObject({
+  bundle: signedEvidenceBundleSchema
 });
 
 export const vaultSecretsQuerySchema = z.object({

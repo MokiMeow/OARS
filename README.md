@@ -113,6 +113,7 @@ Useful commands:
 - `npm run conformance`
 - `npm run release:gate`
 - `npm run test:docker` (runs Postgres-backed integration tests; requires Docker Engine)
+- Set `OARS_TEST_POSTGRES_URL` to a disposable loopback PostgreSQL instance to run the same integration tests directly. See the [testing strategy](docs/06-delivery/testing-strategy.md#optional-postgresql-integration-tests).
 - `npm run backup:create -- --reason="scheduled_backup"`
 - `npm run backup:restore -- --backupId=<backup_id> --reason="restore_rehearsal"`
 - `npm run backup:drill -- --reason="quarterly_drill"`

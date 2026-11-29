@@ -32,7 +32,7 @@ export class PolicyService {
   constructor(private readonly store: PlatformStore) {}
 
   async createPolicy(tenantId: string, version: string, rules: PolicyRule[]): Promise<PolicyDocument> {
-    const policy: PolicyDocument = {
+    const policy: PolicyDocument & { status: "draft" } = {
       id: createId("pol"),
       tenantId,
       version,
@@ -41,7 +41,7 @@ export class PolicyService {
       updatedAt: nowIso(),
       rules: [...rules].sort((a, b) => b.priority - a.priority)
     };
-    await this.store.savePolicy(policy);
+    await this.store.insertPolicyDraft(policy);
     return policy;
   }
 
@@ -51,19 +51,7 @@ export class PolicyService {
       throw new Error(`Policy not found: ${policyId}`);
     }
 
-    const tenantPolicies = await this.store.listPoliciesByTenant(policy.tenantId);
-    for (const candidate of tenantPolicies) {
-      if (candidate.status === "published") {
-        candidate.status = "draft";
-        candidate.updatedAt = nowIso();
-        await this.store.savePolicy(candidate);
-      }
-    }
-
-    policy.status = "published";
-    policy.updatedAt = nowIso();
-    await this.store.savePolicy(policy);
-    return policy;
+    return (await this.store.activatePolicy(policyId, policy.tenantId, nowIso(), false)).policy;
   }
 
   async listPolicies(tenantId: string): Promise<PolicyDocument[]> {
@@ -81,20 +69,33 @@ export class PolicyService {
       throw new Error(`Policy not found: ${policyId}`);
     }
 
-    const previouslyPublished = await this.store.getPublishedPolicy(target.tenantId);
-    if (previouslyPublished && previouslyPublished.id === target.id) {
-      throw new Error(`Policy is already published: ${policyId}`);
-    }
-
-    const published = await this.publishPolicy(policyId);
-    return {
-      policy: published,
-      previousPublishedPolicyId: previouslyPublished?.id ?? null
-    };
+    return this.store.activatePolicy(policyId, target.tenantId, nowIso(), true);
   }
 
   async evaluate(action: ActionRecord, risk: RiskContext, options?: { policyId?: string }): Promise<PolicyEvaluation> {
     const policy = await this.resolvePolicy(action.tenantId, options?.policyId);
+    return this.evaluatePolicy(policy, action, risk);
+  }
+
+  async comparePolicies(tenantId: string, candidate: PolicyDocument, cases: readonly { caseId: string; action: ActionRecord; risk: RiskContext }[]) {
+    if (candidate.tenantId !== tenantId || cases.some(({ action }) => action.tenantId !== tenantId)) {
+      throw new Error("Policy comparison must use a single tenant.");
+    }
+    const baseline = await this.resolvePolicy(tenantId);
+    const results = cases.map(({ caseId, action, risk }) => {
+      const before = this.evaluatePolicy(baseline, action, risk);
+      const after = this.evaluatePolicy(candidate, action, risk);
+      return { caseId, before, after, decisionChanged: before.decision !== after.decision };
+    });
+    return {
+      baseline: { policySetId: baseline.id, policyVersion: baseline.version },
+      candidate: { policySetId: candidate.id, policyVersion: candidate.version },
+      summary: { totalCases: results.length, changedDecisions: results.filter((result) => result.decisionChanged).length },
+      results
+    };
+  }
+
+  private evaluatePolicy(policy: PolicyDocument, action: ActionRecord, risk: RiskContext): PolicyEvaluation {
     const matched = policy.rules.find((rule) => this.matches(rule, action, risk));
 
     if (!matched) {

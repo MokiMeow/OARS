@@ -17,6 +17,16 @@ Define required operational runbooks for production readiness.
 3. Receipt signing failure
 - Trigger: signature generation or verification failures.
 - Owner: Security engineering.
+- Processes signing for the same deployment must use the same key file on a
+  filesystem that supports exclusive directory creation and atomic replacement.
+  Key creation and rotation share a `<key-file>.lock` directory. Existing keys
+  can still sign and verify while a writer holds that lock.
+- If the lock persists after an abrupt stop, quiesce every process that uses the
+  key file and confirm no writer still owns it. Preserve the published file and
+  inspect any adjacent staging file as private key material before clearing the
+  empty lock directory. Restart and verify a historical receipt before rotation.
+  Restore key backups only with writers quiesced. Older application versions
+  require a coordinated upgrade because they do not use this lock.
 
 4. Connector incident response
 - Trigger: connector retries spike or unexpected action failures.

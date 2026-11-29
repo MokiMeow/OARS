@@ -1,9 +1,11 @@
-import { describe, expect, it, afterEach } from "vitest";
+import { describe, expect, it, afterEach, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createId } from "../src/lib/id.js";
 import { ImmutableLedgerService } from "../src/core/services/immutable-ledger-service.js";
+import { BackupRecoveryService } from "../src/core/services/backup-recovery-service.js";
 import { createPlatformContext } from "../src/core/services/platform-context.js";
 import type { ActionReceipt, SecurityEventRecord } from "../src/core/types/domain.js";
 
@@ -142,6 +144,138 @@ describe("BackupRecoveryService", () => {
     const catalog = ctx.backupRecoveryService.listBackups(10);
     expect(catalog.length).toBe(1);
     expect(catalog[0]?.backupId).toBe(backup.backupId);
+  });
+
+  it("restores exact artifact bytes to the current configured paths", () => {
+    ensureDir(testDataDir);
+    const backupRootPath = join(testDataDir, "backups");
+    const donor = join(testDataDir, "original metadata.bin");
+    const destination = join(testDataDir, "rehearsal metadata.bin");
+    const donorNotes = join(testDataDir, "original notes.txt");
+    const destinationNotes = join(testDataDir, "rehearsal notes.txt");
+    const sampleBytes = Buffer.from([0x42, 0x4d, 0x01, 0x02, 0x00, 0xc8, 0xfa]);
+    writeFileSync(donor, sampleBytes);
+    const source = new BackupRecoveryService({
+      backupRootPath, managedFiles: [
+        { id: "metadata", path: donor, required: true }, { id: "notes", path: donorNotes }
+      ]
+    });
+    const archive = source.createBackup("fixture_operator");
+    expect(archive.files[0]).toMatchObject({
+      sizeBytes: sampleBytes.length,
+      sha256: createHash("sha256").update(sampleBytes).digest("hex")
+    });
+
+    writeFileSync(donor, "Donor advanced after the checkpoint");
+    writeFileSync(destination, "Rehearsal target before restore");
+    writeFileSync(donorNotes, "Donor added notes after the checkpoint");
+    writeFileSync(destinationNotes, "Rehearsal notes marked for pruning");
+    const rehearsal = new BackupRecoveryService({
+      backupRootPath, managedFiles: [
+        { id: "metadata", path: destination, required: true }, { id: "notes", path: destinationNotes }
+      ]
+    });
+    const result = rehearsal.restoreBackup(archive.backupId, "fixture_operator", undefined, { pruneMissingFiles: true });
+    expect(result.restoredFileIds).toEqual(["metadata"]);
+    expect(result.deletedMissingFileIds).toEqual(["notes"]);
+    expect(readFileSync(destination)).toEqual(sampleBytes);
+    expect(readFileSync(donor, "utf8")).toBe("Donor advanced after the checkpoint");
+    expect(existsSync(destinationNotes)).toBe(false);
+    expect(readFileSync(donorNotes, "utf8")).toBe("Donor added notes after the checkpoint");
+  });
+
+  it("preserves all active files when a later archive artifact is missing", () => {
+    ensureDir(testDataDir);
+    const backupRootPath = join(testDataDir, "backups");
+    const state = join(testDataDir, "state.json");
+    const summary = join(testDataDir, "summary.json");
+    writeFileSync(state, '{"version":1}');
+    writeFileSync(summary, '{"entries":1}');
+    const recovery = new BackupRecoveryService({
+      backupRootPath,
+      managedFiles: [{ id: "state", path: state }, { id: "summary", path: summary }]
+    });
+    const backup = recovery.createBackup("fixture_operator");
+    const summaryArtifact = backup.files.find((entry) => entry.id === "summary")?.relativePath;
+    expect(summaryArtifact).toBeTruthy();
+    rmSync(join(backupRootPath, backup.backupId, summaryArtifact!));
+
+    writeFileSync(state, '{"version":2}');
+    writeFileSync(summary, '{"entries":2}');
+    expect(() => recovery.restoreBackup(backup.backupId, "fixture_operator"))
+      .toThrow("Backup artifact missing or unreadable for file summary");
+    expect(readFileSync(state, "utf8")).toBe('{"version":2}');
+    expect(readFileSync(summary, "utf8")).toBe('{"entries":2}');
+    expect(recovery.listBackups()).toHaveLength(1);
+  });
+
+  it("restores the file queue and distinguishes empty and legacy inventories", async () => {
+    ensureDir(testDataDir);
+    const backupRootPath = join(testDataDir, "backups");
+    const donorState = join(testDataDir, "donor-state.json");
+    const donorQueue = join(testDataDir, "donor-jobs.json");
+    const targetState = join(testDataDir, "target-state.json");
+    const targetQueue = join(testDataDir, "target-jobs.json");
+    const donorSnapshot = '{"actions":[]}';
+    const targetSnapshot = '{"policies":[]}';
+    function context(state: string, queue: string, mode: "inline" | "queue") {
+      vi.stubEnv("OARS_BACKPLANE_MODE", mode);
+      vi.stubEnv("OARS_BACKPLANE_DRIVER", "file");
+      vi.stubEnv("OARS_BACKPLANE_FILE_PATH", queue);
+      return createPlatformContext({
+        storeMode: "file",
+        dataFilePath: state,
+        backupRootPath,
+        keyFilePath: join(testDataDir, "fixture-keys.json"),
+        ledgerFilePath: join(testDataDir, "fixture-ledger.ndjson"),
+        vaultFilePath: join(testDataDir, "fixture-vault.json"),
+        siemOptions: { autoStartRetry: false, queueFilePath: join(testDataDir, "fixture-siem.json") }
+      });
+    }
+
+    try {
+      writeFileSync(donorState, donorSnapshot);
+      writeFileSync(targetState, targetSnapshot);
+      const legacy = context(donorState, donorQueue, "inline").backupRecoveryService.createBackup("fixture");
+      const donor = context(donorState, donorQueue, "queue");
+      const empty = donor.backupRecoveryService.createBackup("fixture");
+      expect(empty.files.find((file) => file.id === "execution_queue")).toMatchObject({ exists: false });
+      expect(empty.missingRequiredFileIds).toEqual([]);
+
+      const originalJob = await donor.executionBackplane!.enqueue({ tenantId: "fixture", actionId: "original", requestId: "original" });
+      const originalQueue = readFileSync(donorQueue);
+      const archived = donor.backupRecoveryService.createBackup("fixture");
+      expect(archived.files.find((file) => file.id === "execution_queue")).toMatchObject({ sourcePath: donorQueue, exists: true });
+
+      const target = context(targetState, targetQueue, "queue");
+      await target.executionBackplane!.enqueue({ tenantId: "fixture", actionId: "later", requestId: "later" });
+      const targetQueueBefore = readFileSync(targetQueue);
+      expect(() => target.backupRecoveryService.restoreBackup(legacy.backupId, "fixture"))
+        .toThrow(/inventory entry.*execution_queue/);
+      expect(() => target.backupRecoveryService.restoreBackup(empty.backupId, "fixture"))
+        .toThrow(/empty.*execution_queue.*pruneMissingFiles/);
+      expect(readFileSync(targetState, "utf8")).toBe(targetSnapshot);
+      expect(readFileSync(targetQueue)).toEqual(targetQueueBefore);
+
+      expect(target.backupRecoveryService.restoreBackup(archived.backupId, "fixture").restoredFileIds)
+        .toContain("execution_queue");
+      expect(readFileSync(targetState, "utf8")).toBe(donorSnapshot);
+      expect(readFileSync(targetQueue)).toEqual(originalQueue);
+      const restarted = context(targetState, targetQueue, "queue");
+      const jobs = await restarted.executionBackplane!.claim("fixture-worker", 5);
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]).toMatchObject({ id: originalJob.id, tenantId: "fixture", actionId: "original" });
+      expect(readFileSync(donorQueue)).toEqual(originalQueue);
+
+      const pruned = restarted.backupRecoveryService.restoreBackup(empty.backupId, "fixture", undefined, { pruneMissingFiles: true });
+      expect(pruned.deletedMissingFileIds).toContain("execution_queue");
+      const cleared = context(targetState, targetQueue, "queue");
+      expect(await cleared.executionBackplane!.claim("fixture-worker", 5)).toEqual([]);
+      expect(cleared.backupRecoveryService.restoreBackup(empty.backupId, "fixture").skippedMissingFileIds)
+        .toContain("execution_queue");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

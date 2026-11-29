@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { writeJsonAtomically } from "../../lib/atomic-file.js";
 import type {
   AlertRecord,
   ActionReceipt,
@@ -22,6 +23,8 @@ import type {
   AlertRoutingRuleRecord,
   TenantRecord,
   IdempotencyRecord,
+  PendingIdempotencyRecord,
+  CompletedIdempotencyRecord,
   TenantMemberRecord
 } from "../types/domain.js";
 import { DataProtectionService } from "../services/data-protection-service.js";
@@ -92,6 +95,7 @@ function normalizeApprovalRecord(input: ApprovalRecord): ApprovalRecord {
 }
 
 export interface PlatformStore {
+  ensureReady?(): Promise<void>;
   close?(): Promise<void>;
 
   getAction(actionId: string): Promise<ActionRecord | undefined>;
@@ -111,7 +115,8 @@ export interface PlatformStore {
   listReceiptsByAction(actionId: string): Promise<ActionReceipt[]>;
   listReceiptsByTenant(tenantId: string, limit?: number): Promise<ActionReceipt[]>;
 
-  savePolicy(policy: PolicyDocument): Promise<void>;
+  insertPolicyDraft(policy: PolicyDocument & { status: "draft" }): Promise<void>;
+  activatePolicy(policyId: string, tenantId: string, updatedAt: string, requireChange: boolean): Promise<{ policy: PolicyDocument; previousPublishedPolicyId: string | null }>;
   getPolicy(policyId: string): Promise<PolicyDocument | undefined>;
   listPoliciesByTenant(tenantId: string): Promise<PolicyDocument[]>;
   getPublishedPolicy(tenantId: string): Promise<PolicyDocument | undefined>;
@@ -202,31 +207,38 @@ export interface PlatformStore {
     endpoint: string,
     key: string
   ): Promise<IdempotencyRecord | undefined>;
-  saveIdempotencyRecord(record: IdempotencyRecord): Promise<void>;
+  reserveIdempotencyRecord(record: PendingIdempotencyRecord): Promise<IdempotencyRecord | undefined>;
+  completeIdempotencyRecord(record: CompletedIdempotencyRecord): Promise<void>;
   pruneIdempotencyRecords(olderThanIso: string): Promise<number>;
 }
 
 export class FilePlatformStore implements PlatformStore {
-  private state: PersistedState;
+  private cachedState: PersistedState | undefined;
   private readonly dataProtectionService: DataProtectionService;
   private readonly filePath: string;
 
   constructor(filePath: string, dataProtectionService?: DataProtectionService) {
     this.filePath = filePath;
     this.dataProtectionService = dataProtectionService ?? new DataProtectionService();
-    this.state = this.load();
+    this.cachedState = this.load();
   }
 
   async close(): Promise<void> {
     // File-backed store holds no external resources.
   }
 
-  private load(): PersistedState {
-    if (!existsSync(this.filePath)) {
-      return structuredClone(defaultState);
-    }
+  private get state(): PersistedState {
+    return this.cachedState ??= this.load();
+  }
 
-    const raw = readFileSync(this.filePath, "utf8");
+  private load(): PersistedState {
+    let raw: string;
+    try {
+      raw = readFileSync(this.filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return structuredClone(defaultState);
+      throw error;
+    }
     const parsed = JSON.parse(raw) as Partial<PersistedState>;
     const restoredActions = (parsed.actions ?? []).map((action) => ({
       ...action,
@@ -269,30 +281,34 @@ export class FilePlatformStore implements PlatformStore {
   }
 
   private persist(): void {
-    const folder = dirname(this.filePath);
-    if (!existsSync(folder)) {
-      mkdirSync(folder, { recursive: true });
+    try {
+      const state = this.state;
+      const protectedState: PersistedState = {
+        ...state,
+        actions: state.actions.map((action) => ({
+          ...action,
+          input: this.dataProtectionService.protect(action.input) as Record<string, unknown>
+        })),
+        securityEvents: state.securityEvents.map((event) => ({
+          ...event,
+          payload: this.dataProtectionService.protect(event.payload) as Record<string, unknown>
+        })),
+        siemDeadLetters: state.siemDeadLetters.map((deadLetter) => ({
+          ...deadLetter,
+          payload: this.dataProtectionService.protect(deadLetter.payload) as Record<string, unknown>
+        })),
+        evidenceNodes: state.evidenceNodes.map((node) => ({
+          ...node,
+          payload: this.dataProtectionService.protect(node.payload) as Record<string, unknown>
+        }))
+      };
+      mkdirSync(dirname(this.filePath), { recursive: true });
+      writeJsonAtomically(this.filePath, protectedState);
+    } catch (error) {
+      // A later operation must start from the last published state.
+      this.cachedState = undefined;
+      throw error;
     }
-    const protectedState: PersistedState = {
-      ...this.state,
-      actions: this.state.actions.map((action) => ({
-        ...action,
-        input: this.dataProtectionService.protect(action.input) as Record<string, unknown>
-      })),
-      securityEvents: this.state.securityEvents.map((event) => ({
-        ...event,
-        payload: this.dataProtectionService.protect(event.payload) as Record<string, unknown>
-      })),
-      siemDeadLetters: this.state.siemDeadLetters.map((deadLetter) => ({
-        ...deadLetter,
-        payload: this.dataProtectionService.protect(deadLetter.payload) as Record<string, unknown>
-      })),
-      evidenceNodes: this.state.evidenceNodes.map((node) => ({
-        ...node,
-        payload: this.dataProtectionService.protect(node.payload) as Record<string, unknown>
-      }))
-    };
-    writeFileSync(this.filePath, JSON.stringify(protectedState, null, 2), "utf8");
   }
 
   async getAction(actionId: string): Promise<ActionRecord | undefined> {
@@ -380,18 +396,35 @@ export class FilePlatformStore implements PlatformStore {
       .slice(0, safeLimit);
   }
 
-  async savePolicy(policy: PolicyDocument): Promise<void> {
-    const index = this.state.policies.findIndex((entry) => entry.id === policy.id);
-    if (index >= 0) {
-      this.state.policies[index] = policy;
-    } else {
-      this.state.policies.push(policy);
+  async insertPolicyDraft(policy: PolicyDocument & { status: "draft" }): Promise<void> {
+    if (this.state.policies.some((entry) => entry.id === policy.id)) {
+      throw new Error(`Policy already exists: ${policy.id}`);
     }
+    this.state.policies.push({ ...policy, status: "draft" });
     this.persist();
   }
 
   async getPolicy(policyId: string): Promise<PolicyDocument | undefined> {
     return this.state.policies.find((policy) => policy.id === policyId);
+  }
+
+  async activatePolicy(policyId: string, tenantId: string, updatedAt: string, requireChange: boolean): Promise<{ policy: PolicyDocument; previousPublishedPolicyId: string | null }> {
+    const previous = this.state.policies;
+    const target = previous.find((policy) => policy.id === policyId && policy.tenantId === tenantId);
+    if (!target) throw new Error(`Policy not found: ${policyId}`);
+    const active = previous.find((policy) => policy.tenantId === tenantId && policy.status === "published");
+    if (requireChange && active?.id === policyId) throw new Error(`Policy is already published: ${policyId}`);
+
+    const policy: PolicyDocument = { ...target, status: "published", updatedAt };
+    this.state.policies = previous.map((candidate) => {
+      if (candidate.id === policyId) return policy;
+      if (candidate.tenantId === tenantId && candidate.status === "published") {
+        return { ...candidate, status: "draft", updatedAt };
+      }
+      return candidate;
+    });
+    this.persist();
+    return { policy, previousPublishedPolicyId: active?.id ?? null };
   }
 
   async listPoliciesByTenant(tenantId: string): Promise<PolicyDocument[]> {
@@ -797,6 +830,10 @@ export class FilePlatformStore implements PlatformStore {
     endpoint: string,
     key: string
   ): Promise<IdempotencyRecord | undefined> {
+    return this.findIdempotencyRecord(tenantId, subject, endpoint, key);
+  }
+
+  private findIdempotencyRecord(tenantId: string, subject: string, endpoint: string, key: string): IdempotencyRecord | undefined {
     return this.state.idempotencyRecords.find(
       (entry) =>
         entry.tenantId === tenantId &&
@@ -806,13 +843,23 @@ export class FilePlatformStore implements PlatformStore {
     );
   }
 
-  async saveIdempotencyRecord(record: IdempotencyRecord): Promise<void> {
-    const index = this.state.idempotencyRecords.findIndex((entry) => entry.id === record.id);
-    if (index >= 0) {
-      this.state.idempotencyRecords[index] = record;
-    } else {
-      this.state.idempotencyRecords.push(record);
+  async reserveIdempotencyRecord(record: PendingIdempotencyRecord): Promise<IdempotencyRecord | undefined> {
+    const previous = this.findIdempotencyRecord(record.tenantId, record.subject, record.endpoint, record.key);
+    if (previous) return previous;
+    this.writeIdempotencyRecords([...this.state.idempotencyRecords, record]);
+    return undefined;
+  }
+
+  async completeIdempotencyRecord(record: CompletedIdempotencyRecord): Promise<void> {
+    const current = this.findIdempotencyRecord(record.tenantId, record.subject, record.endpoint, record.key);
+    if (current?.state !== "pending" || current.id !== record.id) {
+      throw new Error("Idempotency reservation expired or was already completed.");
     }
+    this.writeIdempotencyRecords(this.state.idempotencyRecords.map((entry) => entry === current ? record : entry));
+  }
+
+  private writeIdempotencyRecords(records: IdempotencyRecord[]): void {
+    this.state.idempotencyRecords = records;
     this.persist();
   }
 
@@ -822,13 +869,13 @@ export class FilePlatformStore implements PlatformStore {
       return 0;
     }
     const before = this.state.idempotencyRecords.length;
-    this.state.idempotencyRecords = this.state.idempotencyRecords.filter((entry) => {
+    const retained = this.state.idempotencyRecords.filter((entry) => {
       const createdAt = Date.parse(entry.createdAt);
       return Number.isNaN(createdAt) ? true : createdAt >= cutoff;
     });
-    const pruned = before - this.state.idempotencyRecords.length;
+    const pruned = before - retained.length;
     if (pruned > 0) {
-      this.persist();
+      this.writeIdempotencyRecords(retained);
     }
     return pruned;
   }

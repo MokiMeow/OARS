@@ -79,8 +79,11 @@ export function buildServer(context = createPlatformContext()) {
     ttlSeconds: Number(process.env.OARS_IDEMPOTENCY_TTL_SECONDS),
     intervalSeconds: Number(process.env.OARS_IDEMPOTENCY_PRUNE_INTERVAL_SECONDS)
   });
-  void idempotencyRetentionService.runOnce();
-  idempotencyRetentionService.start();
+  app.addHook("onReady", async () => {
+    await context.store.ensureReady?.();
+    void idempotencyRetentionService.runOnce();
+    idempotencyRetentionService.start();
+  });
 
   // When configured, derive workload identity from a verified TLS client certificate.
   // This keeps the rest of the auth pipeline unchanged (ServiceIdentityService reads the same headers),

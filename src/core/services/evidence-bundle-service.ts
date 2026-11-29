@@ -3,34 +3,13 @@ import { sha256Hex } from "../../lib/hash.js";
 import { createId } from "../../lib/id.js";
 import { nowIso } from "../../lib/time.js";
 import type { ActionReceipt } from "../types/domain.js";
+import type { signedEvidenceBundleSchema } from "../types/schemas.js";
+import type { z } from "zod";
 import { EvidenceGraphService } from "./evidence-graph-service.js";
 import { SigningKeyService } from "./signing-key-service.js";
 
-export interface SignedEvidenceBundle {
-  bundleId: string;
-  tenantId: string;
-  framework: "eu_ai_act" | "iso_42001" | "soc2";
-  generatedAt: string;
-  summary: {
-    actionCount: number;
-    receiptCount: number;
-  };
-  artifactHashes: string[];
-  artifacts: Array<{
-    receiptId: string;
-    type: string;
-    actionId: string;
-    timestamp: string;
-    decision: string;
-    receiptHash: string;
-  }>;
-  integrity: {
-    bundleHash: string;
-    signature: string;
-    signingKeyId: string;
-    signatureAlg: "Ed25519";
-  };
-}
+export type SignedEvidenceBundle = z.infer<typeof signedEvidenceBundleSchema>;
+type ExportedBundle = Extract<SignedEvidenceBundle, { schemaVersion: 2 }>;
 
 export class EvidenceBundleService {
   constructor(
@@ -41,10 +20,16 @@ export class EvidenceBundleService {
   async createBundle(input: {
     tenantId: string;
     framework: "eu_ai_act" | "iso_42001" | "soc2";
-    actionCount: number;
+    range: ExportedBundle["range"];
     receipts: ActionReceipt[];
-  }): Promise<SignedEvidenceBundle> {
-    const artifacts = input.receipts.map((receipt) => ({
+  }): Promise<ExportedBundle> {
+    const from = Date.parse(input.range.dateFrom);
+    const to = Date.parse(input.range.dateTo);
+    const scopedReceipts = input.receipts.filter((receipt) => {
+      const timestamp = Date.parse(receipt.timestamp);
+      return receipt.tenantId === input.tenantId && timestamp >= from && timestamp <= to;
+    });
+    const artifacts = scopedReceipts.map((receipt) => ({
       receiptId: receipt.receiptId,
       type: receipt.type,
       actionId: receipt.actionId,
@@ -52,35 +37,24 @@ export class EvidenceBundleService {
       decision: receipt.policy.decision,
       receiptHash: receipt.integrity.receiptHash
     }));
-    const artifactHashes = artifacts.map((artifact) => artifact.receiptHash);
-    const bundleId = createId("evb");
-    const generatedAt = nowIso();
-    const bundleHash = sha256Hex(
-      canonicalStringify({
-        bundleId,
-        tenantId: input.tenantId,
-        framework: input.framework,
-        generatedAt,
-        summary: {
-          actionCount: input.actionCount,
-          receiptCount: artifacts.length
-        },
-        artifactHashes
-      })
-    );
-    const signing = this.signingKeyService.sign(input.tenantId, bundleHash);
-
-    const bundle: SignedEvidenceBundle = {
-      bundleId,
+    const manifest: Omit<ExportedBundle, "integrity"> = {
+      schemaVersion: 2,
+      bundleId: createId("evb"),
       tenantId: input.tenantId,
       framework: input.framework,
-      generatedAt,
+      generatedAt: nowIso(),
+      range: input.range,
       summary: {
-        actionCount: input.actionCount,
+        actionCount: new Set(artifacts.map(({ actionId }) => actionId)).size,
         receiptCount: artifacts.length
       },
-      artifactHashes,
+      artifactHashes: artifacts.map((artifact) => artifact.receiptHash),
       artifacts,
+    };
+    const bundleHash = sha256Hex(canonicalStringify(manifest));
+    const signing = this.signingKeyService.sign(input.tenantId, bundleHash);
+    const bundle: ExportedBundle = {
+      ...manifest,
       integrity: {
         bundleHash,
         signature: signing.signature,
@@ -104,20 +78,21 @@ export class EvidenceBundleService {
   verifyBundle(bundle: SignedEvidenceBundle): {
     isHashValid: boolean;
     isSignatureValid: boolean;
+    scope: "full_manifest" | "receipt_hashes_only";
     errors: string[];
   } {
     const errors: string[] = [];
-    const recomputedHash = sha256Hex(
-      canonicalStringify({
-        bundleId: bundle.bundleId,
-        tenantId: bundle.tenantId,
-        framework: bundle.framework,
-        generatedAt: bundle.generatedAt,
-        summary: bundle.summary,
-        artifactHashes: bundle.artifactHashes
-      })
+    const { integrity, ...manifest } = bundle;
+    const { artifacts, ...legacyManifest } = manifest;
+    const isV2 = "schemaVersion" in manifest;
+    const recomputedHash = sha256Hex(canonicalStringify(isV2 ? manifest : legacyManifest));
+    const isManifestConsistent = !isV2 || (
+      artifacts.length === manifest.summary.receiptCount &&
+      artifacts.length === manifest.artifactHashes.length &&
+      new Set(artifacts.map(({ actionId }) => actionId)).size === manifest.summary.actionCount &&
+      artifacts.every(({ receiptHash }, index) => receiptHash === manifest.artifactHashes[index])
     );
-    const isHashValid = recomputedHash === bundle.integrity.bundleHash;
+    const isHashValid = recomputedHash === integrity.bundleHash && isManifestConsistent;
     if (!isHashValid) {
       errors.push("Bundle hash mismatch.");
     }
@@ -125,9 +100,10 @@ export class EvidenceBundleService {
     const isSignatureValid =
       isHashValid &&
       this.signingKeyService.verify(
-        bundle.integrity.bundleHash,
-        bundle.integrity.signature,
-        bundle.integrity.signingKeyId
+        integrity.bundleHash,
+        integrity.signature,
+        integrity.signingKeyId,
+        bundle.tenantId
       );
     if (!isSignatureValid) {
       errors.push("Bundle signature verification failed.");
@@ -136,6 +112,7 @@ export class EvidenceBundleService {
     return {
       isHashValid,
       isSignatureValid,
+      scope: isV2 ? "full_manifest" : "receipt_hashes_only",
       errors
     };
   }

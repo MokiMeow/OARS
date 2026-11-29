@@ -4,6 +4,47 @@
 
 Validate backup integrity, restore readiness, and disaster recovery drill evidence for OARS control-plane artifacts.
 
+These steps cover the file-backed platform. First check
+`GET /v1/admin/backups/status` for `fileOperationsAvailable: true`.
+When the platform store or execution queue uses PostgreSQL, the file
+backup, restore and drill commands refuse the operation. Catalog and
+historical report reads remain available. Use the deployment's database
+backup procedure together with its separate local control-plane artifacts.
+Rehearse recovery in a disposable environment before applying it to live data.
+
+From the repo root, run the offline file recovery regression with Node.js 24
+and npm 11.16.0. It uses a disposable fixture to exercise relocated restore,
+missing archive artifacts, legacy queue inventory and restoration of queued work.
+
+```powershell
+npm ci
+npm test -- tests/backup-ledger.test.ts --maxWorkers=1
+```
+
+[PostgreSQL backup and restore](https://www.postgresql.org/docs/17/backup.html)
+
+### PostgreSQL rehearsal
+
+Select a disposable source and a new empty rehearsal database through your
+normal PostgreSQL client connection settings. Use a fresh archive path in a
+private directory. The following PowerShell commands show a schema and data
+rehearsal. Role ownership and privileges need their own deployment procedure.
+
+```powershell
+pg_dump --format=custom --file $ArchivePath --dbname $SourceDatabase
+createdb $RehearsalDatabase
+pg_restore --exit-on-error --single-transaction --no-owner --no-privileges --dbname $RehearsalDatabase $ArchivePath
+```
+
+Before restart, compare the expected policy, action, receipt, and security-event
+row counts in the source and rehearsal databases. Start a separate OARS
+process against the restored database with the corresponding local artifacts.
+Read a known action and policy by ID, verify its receipt through
+`POST /v1/receipts/verify`, and check the expected ledger head through
+`GET /v1/admin/ledger/verify`. The database archive contains schema and rows.
+The deployment's separate artifact recovery procedure covers the local signing
+and ledger files.
+
 ## Triggers
 
 - Quarterly disaster recovery drill schedule.
@@ -14,6 +55,9 @@ Validate backup integrity, restore readiness, and disaster recovery drill eviden
 - Admin operator with access to backup APIs and scripts.
 - Current production snapshot and immutable evidence retention policy reviewed.
 - Maintenance window approved for restore rehearsal.
+- Stop the API and worker writers before taking or restoring a file backup
+  that must contain a consistent snapshot of both the platform and queue.
+  Run the backup and restore scripts during that maintenance window.
 
 ## Steps
 
@@ -37,6 +81,15 @@ Validate backup integrity, restore readiness, and disaster recovery drill eviden
 - Script: `npm run backup:restore -- --backupId=<id> --reason="restore_rehearsal"`
 - Expected output: restored file list and `restartRequired: true`.
 - Important: restart control-plane services before resuming writes after restore.
+- Restore checks all recorded artifacts before changing configured files.
+  The current configuration maps each artifact ID to its destination.
+  Keep the selected archive and destination directory stable during the
+  maintenance window. File replacement is atomic per destination.
+- A file-queue backup records `execution_queue` at the configured queue path.
+  A backup created without that inventory entry cannot restore into a file
+  queue deployment. If the backup records an empty queue and the target has
+  a queue file, create and inspect a checkpoint of the current state before
+  setting `pruneMissingFiles` to restore the recorded absence.
 
 ## Verification
 

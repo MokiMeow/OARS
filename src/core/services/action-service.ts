@@ -37,8 +37,8 @@ export class ActionService {
     private readonly alertService: AlertService
   ) {}
 
-  async submitAction(request: ActionRequest, requestId: string): Promise<ActionResponse> {
-    const action = this.createActionRecord(request);
+  async submitAction(request: ActionRequest, requestId: string, actionId = createId("act")): Promise<ActionResponse> {
+    const action = this.createActionRecord(request, actionId);
     await this.store.saveAction(action);
 
     const risk = this.riskService.evaluate(action.resource);
@@ -219,10 +219,10 @@ export class ActionService {
     return this.executeAction(action, evaluation, risk, requestId);
   }
 
-  private createActionRecord(request: ActionRequest): ActionRecord {
+  private createActionRecord(request: ActionRequest, actionId: string): ActionRecord {
     const now = nowIso();
     return {
-      id: createId("act"),
+      id: actionId,
       tenantId: request.tenantId,
       state: "requested",
       actor: {

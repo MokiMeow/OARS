@@ -1,8 +1,8 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { describe, expect, it } from "vitest";
-import { GenericContainer, Wait } from "testcontainers";
+import { expect, it } from "vitest";
+import { describePostgres, startPostgresFixture } from "./postgres-fixture.js";
 import { buildServer } from "../src/api/server.js";
 import { createPlatformContext } from "../src/core/services/platform-context.js";
 import { createId } from "../src/lib/id.js";
@@ -11,8 +11,6 @@ import type { PlatformContextOptions } from "../src/core/services/platform-conte
 const adminAuthHeader = {
   authorization: "Bearer dev_admin_token"
 };
-
-const describeDocker = process.env.OARS_DOCKER_TESTS === "1" ? describe : describe.skip;
 
 function cleanup(paths: string[]): void {
   for (const path of paths) {
@@ -32,6 +30,7 @@ function createTestServer(options?: PlatformContextOptions) {
   const drillReportsPath = options?.drillReportsPath ?? join(baseDir, `${suffix}-drill-reports`);
   const drillWorkspacePath = options?.drillWorkspacePath ?? join(baseDir, `${suffix}-drill-workspace`);
   const context = createPlatformContext({
+    dataFilePath: join(baseDir, "state.json"),
     keyFilePath,
     ledgerFilePath,
     vaultFilePath,
@@ -47,28 +46,51 @@ function createTestServer(options?: PlatformContextOptions) {
   };
 }
 
-describeDocker("OARS API (Postgres store)", () => {
-  it("executes action flow and verifies receipts end-to-end", async () => {
-    const postgres = await new GenericContainer("postgres:16-alpine")
-      .withExposedPorts(5432)
-      .withEnvironment({
-        POSTGRES_PASSWORD: "postgres",
-        POSTGRES_USER: "postgres",
-        POSTGRES_DB: "oars"
-      })
-      .withWaitStrategy(Wait.forListeningPorts())
-      .start();
-
-    const host = postgres.getHost();
-    const port = postgres.getMappedPort(5432);
-    const postgresUrl = `postgres://postgres:postgres@${host}:${port}/oars`;
-
-    const { app, baseDir } = createTestServer({
-        storeMode: "postgres",
-        postgresUrl
-      });
+describePostgres("OARS API (Postgres store)", () => {
+  it("executes action flow and verifies receipts end-to-end", async ({ onTestFinished }) => {
+    const postgres = await startPostgresFixture();
+    onTestFinished(postgres.stop);
+    const options: PlatformContextOptions = {
+      storeMode: "postgres",
+      postgresUrl: postgres.url
+    };
+    const { app, baseDir } = createTestServer(options);
+    const replica = createTestServer(options);
 
     try {
+      const startup = await Promise.all([app, replica.app].map((server) => server.inject({
+        method: "GET", url: "/v1/policies?tenantId=tenant_alpha", headers: adminAuthHeader
+      })));
+      expect(startup.map((response) => response.statusCode)).toEqual([200, 200]);
+
+      const requestPolicy = (method: "GET" | "POST", url: string, payload?: { tenantId: string; version: string; rules: unknown[] }) =>
+        app.inject({ method, url, headers: adminAuthHeader, ...(payload ? { payload } : {}) });
+      const versions = [];
+      for (const version of ["v1", "v2", "v3"]) {
+        const created = await requestPolicy("POST", "/v1/policies", {
+          tenantId: "tenant_alpha",
+          version,
+          rules: [{ id: "approve-high", description: "Require approval for high risk", priority: 1, match: { riskTiers: ["high"] }, decision: "approve" }]
+        });
+        expect(created.statusCode).toBe(201);
+        versions.push(created.json<{ id: string }>().id);
+      }
+      const [first, second, third] = versions;
+      const published = await requestPolicy("POST", `/v1/policies/${first}/publish`);
+      expect(published.statusCode).toBe(200);
+      const rollbacks = await Promise.all([second, third].map(async (id) => {
+        const reply = await requestPolicy("POST", `/v1/policies/${id}/rollback`);
+        expect(reply.statusCode).toBe(200);
+        return reply.json<{ policy: { id: string }; previousPublishedPolicyId: string }>();
+      }));
+      const policies = await requestPolicy("GET", "/v1/policies?tenantId=tenant_alpha");
+      const active = policies.json<{ items: Array<{ id: string; status: string }> }>().items.filter((policy) => policy.status === "published");
+      expect(active).toHaveLength(1);
+      const final = rollbacks.find((rollback) => rollback.policy.id === active[0]?.id);
+      const preceding = rollbacks.find((rollback) => rollback !== final);
+      expect(final?.previousPublishedPolicyId).toBe(preceding?.policy.id);
+      expect(preceding?.previousPublishedPolicyId).toBe(first);
+
       const actionResponse = await app.inject({
         method: "POST",
         url: "/v1/actions",
@@ -144,10 +166,55 @@ describeDocker("OARS API (Postgres store)", () => {
       expect(replay.statusCode).toBe(202);
       const replayBody = replay.json() as { actionId: string };
       expect(replayBody.actionId).toBe(actionBody.actionId);
+
+      // A leftover local state file cannot make a file-only backup look
+      // complete when the active action and policy data live in PostgreSQL.
+      const stalePath = join(baseDir, "state.json");
+      const staleState = '{"actions":[]}';
+      writeFileSync(stalePath, staleState, "utf8");
+      const backupStatus = await app.inject({
+        method: "GET", url: "/v1/admin/backups/status", headers: adminAuthHeader
+      });
+      expect(backupStatus.json()).toMatchObject({
+        fileOperationsAvailable: false,
+        unavailableReason: expect.stringContaining("PostgreSQL"),
+        backupCount: 0
+      });
+      for (const [url, payload] of [
+        ["/v1/admin/backups", {}],
+        ["/v1/admin/backups/restore", { backupId: "bkp_fixture" }],
+        ["/v1/admin/backups/drills", {}]
+      ] as const) {
+        const response = await app.inject({ method: "POST", url, headers: adminAuthHeader, payload });
+        expect(response.statusCode).toBe(409);
+        expect(response.json()).toMatchObject({ error: { message: expect.stringContaining("PostgreSQL") } });
+      }
+      expect(readFileSync(stalePath, "utf8")).toBe(staleState);
+      const history = await app.inject({
+        method: "GET", url: "/v1/admin/backups", headers: adminAuthHeader
+      });
+      expect(history.statusCode).toBe(200);
+      expect(history.json()).toEqual({ items: [] });
+
+      const missing = new URL(postgres.url);
+      missing.pathname += "_missing";
+      const failed = createTestServer({ ...options, postgresUrl: missing.href });
+      try {
+        await expect(failed.app.listen({ host: "127.0.0.1", port: 0 })).rejects.toMatchObject({ code: "3D000" });
+        expect(failed.app.server.listening).toBe(false);
+      } finally {
+        try {
+          await failed.app.close();
+        } finally {
+          cleanup([failed.baseDir]);
+        }
+      }
     } finally {
-      await app.close();
-      await postgres.stop();
-      cleanup([baseDir]);
+      try {
+        await Promise.all([app.close(), replica.app.close()]);
+      } finally {
+        cleanup([baseDir, replica.baseDir]);
+      }
     }
   }, 120_000);
 });

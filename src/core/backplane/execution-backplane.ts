@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { withAsyncFileWriteLock, writeJsonAtomically } from "../../lib/atomic-file.js";
 import { nowIso } from "../../lib/time.js";
 import { createId } from "../../lib/id.js";
 import type { Pool as PgPool } from "pg";
@@ -27,12 +28,18 @@ export interface ExecutionJobRecord {
 }
 
 export interface ExecutionBackplane {
+  readonly leaseDurationMs: number;
   close?(): Promise<void>;
   enqueue(action: { tenantId: string; actionId: string; requestId: string }): Promise<ExecutionJobRecord>;
   claim(workerId: string, limit: number): Promise<ExecutionJobRecord[]>;
-  complete(jobId: string, workerId: string): Promise<void>;
-  fail(jobId: string, workerId: string, error: string, retryDelaySeconds: number): Promise<ExecutionJobRecord | null>;
+  renew(lease: ExecutionLease): Promise<boolean>;
+  complete(lease: ExecutionLease): Promise<boolean>;
+  fail(lease: ExecutionLease, error: string, retryDelaySeconds: number): Promise<ExecutionJobRecord | null>;
 }
+
+export type ExecutionLease = Pick<ExecutionJobRecord, "id" | "lockedBy" | "attemptCount">;
+const LEASE_EXPIRED = "Execution lease expired before an outcome was recorded.";
+const FILE_QUEUE_LOCK_WAIT_MS = 2_000;
 
 function safeParseInt(value: string | undefined, fallback: number, min: number): number {
   if (!value) return fallback;
@@ -41,18 +48,31 @@ function safeParseInt(value: string | undefined, fallback: number, min: number):
   return parsed;
 }
 
-function ensureDir(path: string): void {
-  const dir = dirname(path);
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
-  }
+type NewJob = Pick<ExecutionJobRecord, "tenantId" | "actionId" | "requestId">;
+type FileQueueState = { jobs: ExecutionJobRecord[] };
+
+function createJob(action: NewJob, maxAttempts: number): ExecutionJobRecord {
+  const now = nowIso();
+  return {
+    id: createId("job"),
+    tenantId: action.tenantId,
+    actionId: action.actionId,
+    requestId: action.requestId,
+    status: "pending",
+    attemptCount: 0,
+    maxAttempts,
+    availableAt: now,
+    lockedAt: null,
+    lockedBy: null,
+    lastError: null,
+    createdAt: now,
+    updatedAt: now
+  };
 }
 
-function atomicWriteJson(path: string, data: unknown): void {
-  ensureDir(path);
-  const tmp = `${path}.${createId("tmp")}`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-  renameSync(tmp, path);
+function checkJobTenant(job: ExecutionJobRecord, action: NewJob): ExecutionJobRecord {
+  if (job.tenantId !== action.tenantId) throw new Error("Execution job does not match the submitting tenant.");
+  return job;
 }
 
 export class FileExecutionBackplane implements ExecutionBackplane {
@@ -60,62 +80,54 @@ export class FileExecutionBackplane implements ExecutionBackplane {
   private readonly maxAttempts: number;
 
   constructor(
-    private readonly filePath: string,
+    readonly filePath: string,
     options?: { lockTimeoutSeconds?: number | undefined; maxAttempts?: number | undefined }
   ) {
     this.lockTimeoutSeconds = options?.lockTimeoutSeconds ?? 60;
     this.maxAttempts = options?.maxAttempts ?? 1;
   }
 
-  async enqueue(action: { tenantId: string; actionId: string; requestId: string }): Promise<ExecutionJobRecord> {
-    const state = this.load();
-    const existing = state.jobs.find(
-      (job) => job.actionId === action.actionId && (job.status === "pending" || job.status === "running")
-    );
-    if (existing) {
-      return existing;
-    }
+  get leaseDurationMs(): number {
+    return this.lockTimeoutSeconds * 1000;
+  }
 
-    const now = nowIso();
-    const job: ExecutionJobRecord = {
-      id: createId("job"),
-      tenantId: action.tenantId,
-      actionId: action.actionId,
-      requestId: action.requestId,
-      status: "pending",
-      attemptCount: 0,
-      maxAttempts: this.maxAttempts,
-      availableAt: now,
-      lockedAt: null,
-      lockedBy: null,
-      lastError: null,
-      createdAt: now,
-      updatedAt: now
-    };
-    state.jobs.push(job);
-    this.save(state);
-    return job;
+  async enqueue(action: NewJob): Promise<ExecutionJobRecord> {
+    return this.withState((state) => {
+      const existing = state.jobs.find((job) => job.actionId === action.actionId &&
+        (job.status === "pending" || job.status === "running"));
+      if (existing) return checkJobTenant(existing, action);
+      const job = createJob(action, this.maxAttempts);
+      state.jobs.push(job);
+      this.save(state);
+      return job;
+    });
   }
 
   async claim(workerId: string, limit: number): Promise<ExecutionJobRecord[]> {
-    const state = this.load();
+    return this.withState((state) => this.claimPending(state, workerId, limit));
+  }
+
+  private claimPending(state: FileQueueState, workerId: string, limit: number): ExecutionJobRecord[] {
     const now = Date.now();
-    const lockCutoff = now - this.lockTimeoutSeconds * 1000;
+    const lockCutoff = now - this.leaseDurationMs;
+    let expired = false;
 
     for (const job of state.jobs) {
       if (job.status === "running" && job.lockedAt) {
         const lockedMs = Date.parse(job.lockedAt);
         if (!Number.isNaN(lockedMs) && lockedMs <= lockCutoff) {
-          job.status = "pending";
+          job.status = job.attemptCount >= job.maxAttempts ? "dead" : "pending";
+          job.lastError = LEASE_EXPIRED;
           job.lockedAt = null;
           job.lockedBy = null;
           job.updatedAt = nowIso();
+          expired = true;
         }
       }
     }
 
     const eligible = state.jobs
-      .filter((job) => job.status === "pending")
+      .filter((job) => job.status === "pending" && job.attemptCount < job.maxAttempts)
       .filter((job) => Date.parse(job.availableAt) <= now)
       .sort((a, b) => a.availableAt.localeCompare(b.availableAt));
 
@@ -130,66 +142,92 @@ export class FileExecutionBackplane implements ExecutionBackplane {
       claimed.push(job);
     }
 
-    if (claimed.length > 0) {
+    if (expired || claimed.length > 0) {
       this.save(state);
     }
     return claimed;
   }
 
-  async complete(jobId: string, workerId: string): Promise<void> {
-    const state = this.load();
-    const job = state.jobs.find((entry) => entry.id === jobId);
-    if (!job) return;
-    if (job.lockedBy && job.lockedBy !== workerId) return;
-    job.status = "succeeded";
-    job.lockedAt = null;
-    job.lockedBy = null;
-    job.updatedAt = nowIso();
-    this.save(state);
+  private findOwnedJob(state: FileQueueState, lease: ExecutionLease): ExecutionJobRecord | undefined {
+    const cutoff = Date.now() - this.leaseDurationMs;
+    return state.jobs.find((job) => job.id === lease.id && job.status === "running" &&
+      job.lockedBy !== null && job.lockedBy === lease.lockedBy && job.attemptCount === lease.attemptCount &&
+      job.lockedAt !== null && Date.parse(job.lockedAt) > cutoff);
   }
 
-  async fail(jobId: string, workerId: string, error: string, retryDelaySeconds: number): Promise<ExecutionJobRecord | null> {
-    const state = this.load();
-    const job = state.jobs.find((entry) => entry.id === jobId);
-    if (!job) return null;
-    if (job.lockedBy && job.lockedBy !== workerId) return null;
-    job.lastError = error;
-    job.lockedAt = null;
-    job.lockedBy = null;
-    job.updatedAt = nowIso();
-
-    if (job.attemptCount >= job.maxAttempts) {
-      job.status = "dead";
-    } else {
-      job.status = "pending";
-      job.availableAt = new Date(Date.now() + Math.max(0, retryDelaySeconds) * 1000).toISOString();
-    }
-
-    this.save(state);
-    return job;
+  async renew(lease: ExecutionLease): Promise<boolean> {
+    return this.withState((state) => {
+      const job = this.findOwnedJob(state, lease);
+      if (!job) return false;
+      job.lockedAt = job.updatedAt = nowIso();
+      this.save(state);
+      return true;
+    });
   }
 
-  private load(): { jobs: ExecutionJobRecord[] } {
-    try {
-      if (!existsSync(this.filePath)) {
-        return { jobs: [] };
+  async complete(lease: ExecutionLease): Promise<boolean> {
+    return this.withState((state) => {
+      const job = this.findOwnedJob(state, lease);
+      if (!job) return false;
+      job.status = "succeeded";
+      job.lockedAt = null;
+      job.lockedBy = null;
+      job.updatedAt = nowIso();
+      this.save(state);
+      return true;
+    });
+  }
+
+  async fail(lease: ExecutionLease, error: string, retryDelaySeconds: number): Promise<ExecutionJobRecord | null> {
+    return this.withState((state) => {
+      const job = this.findOwnedJob(state, lease);
+      if (!job) return null;
+      job.lastError = error;
+      job.lockedAt = null;
+      job.lockedBy = null;
+      job.updatedAt = nowIso();
+
+      if (job.attemptCount >= job.maxAttempts) {
+        job.status = "dead";
+      } else {
+        job.status = "pending";
+        job.availableAt = new Date(Date.now() + Math.max(0, retryDelaySeconds) * 1000).toISOString();
       }
-      const raw = readFileSync(this.filePath, "utf8");
-      const parsed = JSON.parse(raw) as unknown;
-      if (!parsed || typeof parsed !== "object") return { jobs: [] };
-      const jobs = (parsed as { jobs?: unknown }).jobs;
-      return { jobs: Array.isArray(jobs) ? (jobs as ExecutionJobRecord[]) : [] };
-    } catch {
-      return { jobs: [] };
-    }
+
+      this.save(state);
+      return job;
+    });
   }
 
-  private save(state: { jobs: ExecutionJobRecord[] }): void {
-    atomicWriteJson(this.filePath, state);
+  private load(): FileQueueState {
+    let raw: string;
+    try {
+      raw = readFileSync(this.filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { jobs: [] };
+      throw error;
+    }
+    let state: Partial<FileQueueState> | null;
+    try {
+      state = JSON.parse(raw) as Partial<FileQueueState> | null;
+    } catch {
+      throw new Error("Execution queue file contains invalid JSON.");
+    }
+    if (!Array.isArray(state?.jobs)) throw new Error("Execution queue file must contain a jobs array.");
+    return { jobs: state.jobs };
+  }
+
+  private save(state: FileQueueState): void {
+    writeJsonAtomically(this.filePath, state);
+  }
+
+  private withState<T>(update: (state: FileQueueState) => T): Promise<T> {
+    return withAsyncFileWriteLock(this.filePath, "Execution queue file", FILE_QUEUE_LOCK_WAIT_MS, () => update(this.load()));
   }
 }
 
 type PgRow<T> = { data: T };
+const ACTIVE_LEASE = "id=$1 AND status='running' AND locked_by=$2 AND attempt_count=$3 AND locked_at > NOW() - ($4::int * INTERVAL '1 second')";
 
 export class PostgresExecutionBackplane implements ExecutionBackplane {
   private readonly pool: PgPool;
@@ -201,6 +239,9 @@ export class PostgresExecutionBackplane implements ExecutionBackplane {
     options?: { lockTimeoutSeconds?: number | undefined; maxAttempts?: number | undefined }
   ) {
     this.pool = new Pool({ connectionString });
+    this.pool.on("error", () => {
+      console.warn("PostgreSQL execution backplane lost an idle connection.");
+    });
     this.lockTimeoutSeconds = options?.lockTimeoutSeconds ?? 60;
     this.maxAttempts = options?.maxAttempts ?? 1;
   }
@@ -209,54 +250,44 @@ export class PostgresExecutionBackplane implements ExecutionBackplane {
     await this.pool.end();
   }
 
-  async enqueue(action: { tenantId: string; actionId: string; requestId: string }): Promise<ExecutionJobRecord> {
-    const inflight = await this.pool.query<PgRow<ExecutionJobRecord>>(
-      "SELECT data FROM oars_execution_jobs WHERE action_id=$1 AND status IN ('pending','running') LIMIT 1",
-      [action.actionId]
-    );
-    const existing = inflight.rows[0]?.data;
-    if (existing) {
-      return existing;
+  async enqueue(action: NewJob): Promise<ExecutionJobRecord> {
+    const client = await this.pool.connect();
+    try {
+      // Resolve an existing active job after acquiring the lock so this query
+      // sees the committed write of any preceding enqueuer for this action.
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      const scope = JSON.stringify(["oars.execution.enqueue", action.actionId]);
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [scope]);
+      const inflight = await client.query<PgRow<ExecutionJobRecord>>(
+        `SELECT data FROM oars_execution_jobs WHERE action_id=$1
+         AND status IN ('pending','running') ORDER BY created_at ASC, id ASC LIMIT 1`,
+        [action.actionId]
+      );
+      const existing = inflight.rows[0]?.data;
+      if (existing) {
+        checkJobTenant(existing, action);
+        await client.query("COMMIT");
+        return existing;
+      }
+
+      const job = createJob(action, this.maxAttempts);
+      await client.query(
+        `INSERT INTO oars_execution_jobs (id, tenant_id, action_id, request_id, status, attempt_count, max_attempts, available_at, locked_at, locked_by, last_error, created_at, updated_at, data)
+         VALUES ($1,$2,$3,$4,'pending',0,$5,$6,NULL,NULL,NULL,$6,$6,$7::jsonb)`,
+        [job.id, job.tenantId, job.actionId, job.requestId, job.maxAttempts, new Date(job.createdAt), JSON.stringify(job)]
+      );
+      await client.query("COMMIT");
+      return job;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
     }
+  }
 
-    const now = nowIso();
-    const job: ExecutionJobRecord = {
-      id: createId("job"),
-      tenantId: action.tenantId,
-      actionId: action.actionId,
-      requestId: action.requestId,
-      status: "pending",
-      attemptCount: 0,
-      maxAttempts: this.maxAttempts,
-      availableAt: now,
-      lockedAt: null,
-      lockedBy: null,
-      lastError: null,
-      createdAt: now,
-      updatedAt: now
-    };
-
-    await this.pool.query(
-      `INSERT INTO oars_execution_jobs (id, tenant_id, action_id, request_id, status, attempt_count, max_attempts, available_at, locked_at, locked_by, last_error, created_at, updated_at, data)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb)`,
-      [
-        job.id,
-        job.tenantId,
-        job.actionId,
-        job.requestId,
-        job.status,
-        job.attemptCount,
-        job.maxAttempts,
-        new Date(Date.parse(job.availableAt)),
-        null,
-        null,
-        null,
-        new Date(Date.parse(job.createdAt)),
-        new Date(Date.parse(job.updatedAt)),
-        JSON.stringify(job)
-      ]
-    );
-    return job;
+  get leaseDurationMs(): number {
+    return this.lockTimeoutSeconds * 1000;
   }
 
   async claim(workerId: string, limit: number): Promise<ExecutionJobRecord[]> {
@@ -264,39 +295,40 @@ export class PostgresExecutionBackplane implements ExecutionBackplane {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
-      const result = await client.query<PgRow<ExecutionJobRecord>>(
-        `WITH candidate AS (
-           SELECT id
-           FROM oars_execution_jobs
-           WHERE (
-             (status='pending' AND available_at <= NOW())
-             OR
-             (status='running' AND locked_at IS NOT NULL AND locked_at <= NOW() - ($1::text || ' seconds')::interval)
-           )
-           ORDER BY available_at ASC, created_at ASC
-           LIMIT $2
-           FOR UPDATE SKIP LOCKED
+      await client.query(
+        `WITH exhausted AS (
+           SELECT id FROM oars_execution_jobs
+           WHERE status='running' AND locked_at <= NOW() - ($1::int * INTERVAL '1 second')
+             AND attempt_count >= max_attempts
+           ORDER BY locked_at ASC
+           LIMIT $2 FOR UPDATE SKIP LOCKED
          )
          UPDATE oars_execution_jobs j
-         SET status='running',
-             attempt_count=j.attempt_count + 1,
-             locked_at=NOW(),
-             locked_by=$3,
-             updated_at=NOW(),
-             data=jsonb_set(
-               jsonb_set(
-                 jsonb_set(
-                   jsonb_set(j.data, '{status}', '\"running\"'::jsonb, true),
-                   '{attemptCount}', to_jsonb(j.attempt_count + 1), true
-                 ),
-                 '{lockedAt}', to_jsonb(NOW()::text), true
-               ),
-               '{lockedBy}', to_jsonb($3::text), true
+         SET status='dead', locked_at=NULL, locked_by=NULL, last_error=$3, updated_at=NOW(),
+             data=j.data || jsonb_build_object('status','dead','lockedAt',NULL,'lockedBy',NULL,'lastError',$3::text,'updatedAt',NOW()::text)
+         FROM exhausted WHERE j.id=exhausted.id`,
+        [this.lockTimeoutSeconds, safeLimit, LEASE_EXPIRED]
+      );
+      const result = await client.query<PgRow<ExecutionJobRecord>>(
+        `WITH candidate AS (
+           SELECT id FROM oars_execution_jobs
+           WHERE attempt_count < max_attempts AND (
+             (status='pending' AND available_at <= NOW())
+             OR (status='running' AND locked_at <= NOW() - ($1::int * INTERVAL '1 second'))
+           )
+           ORDER BY available_at ASC, created_at ASC
+           LIMIT $2 FOR UPDATE SKIP LOCKED
+         )
+         UPDATE oars_execution_jobs j
+         SET status='running', attempt_count=j.attempt_count + 1,
+             locked_at=NOW(), locked_by=$3, updated_at=NOW(),
+             data=j.data || jsonb_build_object(
+               'status','running','attemptCount',j.attempt_count+1,
+               'lockedAt',NOW()::text,'lockedBy',$3::text,'updatedAt',NOW()::text
              )
-         FROM candidate
-         WHERE j.id=candidate.id
+         FROM candidate WHERE j.id=candidate.id
          RETURNING j.data`,
-        [String(this.lockTimeoutSeconds), safeLimit, workerId]
+        [this.lockTimeoutSeconds, safeLimit, workerId]
       );
       await client.query("COMMIT");
       return result.rows.map((row) => row.data);
@@ -308,52 +340,47 @@ export class PostgresExecutionBackplane implements ExecutionBackplane {
     }
   }
 
-  async complete(jobId: string, workerId: string): Promise<void> {
-    await this.pool.query(
-      `UPDATE oars_execution_jobs
-       SET status='succeeded',
-           locked_at=NULL,
-           locked_by=NULL,
-           updated_at=NOW(),
-           data=jsonb_set(jsonb_set(jsonb_set(data, '{status}', '\"succeeded\"'::jsonb, true), '{lockedAt}', 'null'::jsonb, true), '{lockedBy}', 'null'::jsonb, true)
-       WHERE id=$1 AND (locked_by IS NULL OR locked_by=$2)`,
-      [jobId, workerId]
-    );
+  private leaseParameters(lease: ExecutionLease) {
+    return [lease.id, lease.lockedBy, lease.attemptCount, this.lockTimeoutSeconds];
   }
 
-  async fail(jobId: string, workerId: string, error: string, retryDelaySeconds: number): Promise<ExecutionJobRecord | null> {
+  async renew(lease: ExecutionLease): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE oars_execution_jobs
+       SET locked_at=NOW(), updated_at=NOW(),
+           data=data || jsonb_build_object('lockedAt', NOW()::text, 'updatedAt', NOW()::text)
+       WHERE ${ACTIVE_LEASE}`,
+      this.leaseParameters(lease)
+    );
+    return result.rowCount === 1;
+  }
+
+  async complete(lease: ExecutionLease): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE oars_execution_jobs
+       SET status='succeeded', locked_at=NULL, locked_by=NULL, updated_at=NOW(),
+           data=data || jsonb_build_object('status','succeeded','lockedAt',NULL,'lockedBy',NULL,'updatedAt',NOW()::text)
+       WHERE ${ACTIVE_LEASE}`,
+      this.leaseParameters(lease)
+    );
+    return result.rowCount === 1;
+  }
+
+  async fail(lease: ExecutionLease, error: string, retryDelaySeconds: number): Promise<ExecutionJobRecord | null> {
     const delaySeconds = Math.max(0, Math.floor(retryDelaySeconds));
     const result = await this.pool.query<PgRow<ExecutionJobRecord>>(
       `UPDATE oars_execution_jobs
        SET status = CASE WHEN attempt_count >= max_attempts THEN 'dead' ELSE 'pending' END,
-           available_at = CASE WHEN attempt_count >= max_attempts THEN available_at ELSE NOW() + ($3::text || ' seconds')::interval END,
-           locked_at = NULL,
-           locked_by = NULL,
-           last_error = $4,
-           updated_at = NOW(),
-           data = jsonb_set(
-             jsonb_set(
-               jsonb_set(
-                 jsonb_set(
-                   jsonb_set(
-                     data,
-                     '{status}',
-                     CASE WHEN attempt_count >= max_attempts THEN '\"dead\"'::jsonb ELSE '\"pending\"'::jsonb END,
-                     true
-                   ),
-                   '{availableAt}',
-                   CASE WHEN attempt_count >= max_attempts THEN data->'availableAt' ELSE to_jsonb((NOW() + ($3::text || ' seconds')::interval)::text) END,
-                   true
-                 ),
-                 '{lockedAt}', 'null'::jsonb, true
-               ),
-               '{lockedBy}', 'null'::jsonb, true
-             ),
-             '{lastError}', to_jsonb($4::text), true
+           available_at = CASE WHEN attempt_count >= max_attempts THEN available_at ELSE NOW() + ($5::int * INTERVAL '1 second') END,
+           locked_at=NULL, locked_by=NULL, last_error=$6, updated_at=NOW(),
+           data=data || jsonb_build_object(
+             'status', CASE WHEN attempt_count >= max_attempts THEN 'dead' ELSE 'pending' END,
+             'availableAt', CASE WHEN attempt_count >= max_attempts THEN available_at ELSE NOW() + ($5::int * INTERVAL '1 second') END,
+             'lockedAt', NULL, 'lockedBy', NULL, 'lastError', $6::text, 'updatedAt', NOW()::text
            )
-       WHERE id=$1 AND (locked_by IS NULL OR locked_by=$2)
+       WHERE ${ACTIVE_LEASE}
        RETURNING data`,
-      [jobId, workerId, String(delaySeconds), error]
+      [...this.leaseParameters(lease), delaySeconds, error]
     );
     return result.rows[0]?.data ?? null;
   }

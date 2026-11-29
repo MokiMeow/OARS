@@ -6,6 +6,16 @@
 - Auth: OAuth2 bearer tokens (scoped)
 - Content type: `application/json`
 - Idempotency header: `Idempotency-Key`
+
+OARS reserves an action submission key before evaluating or executing the action.
+The key is scoped to the tenant, authenticated subject and endpoint. Repeating a
+completed request returns its stored response. A key with a different payload
+returns `409 idempotency_conflict`.
+
+A duplicate whose original response is missing returns `409 idempotency_pending`
+with the reserved action ID. Retry the same key or check `GET /v1/actions/{actionId}`.
+After interruption the record remains pending until the retention policy removes
+it, so an uncertain submission is never retried automatically during that window.
 - Correlation header: `X-Request-Id`
 - Service workload identity headers (when mTLS enforcement enabled):
   - `X-OARS-mTLS-Subject`
@@ -180,6 +190,25 @@ Notes:
 - `POST /v1/policies/{policyId}/publish`
 - `POST /v1/policies/{policyId}/rollback`
 
+Publishing and rollback activate one policy version per tenant. PostgreSQL
+instances serialize activation for the same tenant and commit both status
+changes together. The single-process file store replaces its state file in
+one operation. Rollback returns the policy that was active immediately before
+the switch in `previousPublishedPolicyId`.
+
+### Preview policy changes
+
+`POST /v1/policies/compare` requires `policies:read` and access to the tenant.
+Send `tenantId`, `candidatePolicyId` and 1 to 50 `cases`. Each case contains a
+unique `caseId` and the same action fields as policy simulation (`agentId`,
+`resource`, and optional `userId`, `context`, and `input`).
+
+The response identifies the active baseline and candidate versions, counts
+changed decisions, and lists each case's before-and-after decisions, matching
+rules and rationale. If no policy has been published, the baseline is the
+built-in policy. The comparison uses the same timestamp and risk for each pair
+and creates no actions, evidence or policy activation.
+
 Policy rule matching supports:
 
 - `toolIds`, `operations`, `targetContains`
@@ -189,17 +218,22 @@ Policy rule matching supports:
 
 ### Evidence Export
 
-`POST /evidence/exports`
+`POST /v1/evidence/exports`
 
 Request includes:
 
 - framework (`eu_ai_act`, `iso_42001`, `soc2`)
-- scope (tenant/system/time window)
-- export format
+- `tenantId` and the inclusive UTC window `dateFrom` through `dateTo`
 
 Evidence bundle verification:
 
-- `POST /evidence/exports/verify`
+- `POST /v1/evidence/exports/verify` accepts `{ "bundle": ... }`.
+- New exports use `schemaVersion: 2`. The tenant key signs the hash of the
+  canonical bundle manifest, including the requested range, each receipt
+  summary, and the number of distinct actions represented in the range.
+- Verification reports `scope: "full_manifest"` for version 2. Legacy
+  exports remain verifiable with `scope: "receipt_hashes_only"`. For those
+  files, consult the original receipts for authenticated artifact details.
 
 Evidence graph APIs:
 
