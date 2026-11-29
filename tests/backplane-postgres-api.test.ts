@@ -31,6 +31,7 @@ function createTestServer(options?: PlatformContextOptions) {
   const drillReportsPath = options?.drillReportsPath ?? join(baseDir, `${suffix}-drill-reports`);
   const drillWorkspacePath = options?.drillWorkspacePath ?? join(baseDir, `${suffix}-drill-workspace`);
   const context = createPlatformContext({
+    dataFilePath: join(baseDir, `${suffix}-state.json`),
     keyFilePath,
     ledgerFilePath,
     vaultFilePath,
@@ -74,6 +75,27 @@ describePostgres("OARS API (Postgres store + backplane queue)", () => {
     });
 
     try {
+      const fileStore = createTestServer({
+        storeMode: "file",
+        postgresUrl: postgres.url
+      });
+      try {
+        const backupStatus = await fileStore.app.inject({
+          method: "GET", url: "/v1/admin/backups/status", headers: adminAuthHeader
+        });
+        expect(backupStatus.statusCode).toBe(200);
+        expect(backupStatus.json()).toMatchObject({
+          fileOperationsAvailable: false,
+          unavailableReason: expect.stringContaining("PostgreSQL")
+        });
+      } finally {
+        try {
+          await fileStore.app.close();
+        } finally {
+          cleanup([fileStore.baseDir]);
+        }
+      }
+
       const actionResponse = await app.inject({
         method: "POST",
         url: "/v1/actions",

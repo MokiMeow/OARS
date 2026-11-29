@@ -1,9 +1,11 @@
 import { describe, expect, it, afterEach } from "vitest";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createId } from "../src/lib/id.js";
 import { ImmutableLedgerService } from "../src/core/services/immutable-ledger-service.js";
+import { BackupRecoveryService } from "../src/core/services/backup-recovery-service.js";
 import { createPlatformContext } from "../src/core/services/platform-context.js";
 import type { ActionReceipt, SecurityEventRecord } from "../src/core/types/domain.js";
 
@@ -142,6 +144,69 @@ describe("BackupRecoveryService", () => {
     const catalog = ctx.backupRecoveryService.listBackups(10);
     expect(catalog.length).toBe(1);
     expect(catalog[0]?.backupId).toBe(backup.backupId);
+  });
+
+  it("restores exact artifact bytes to the current configured paths", () => {
+    ensureDir(testDataDir);
+    const backupRootPath = join(testDataDir, "backups");
+    const donor = join(testDataDir, "original metadata.bin");
+    const destination = join(testDataDir, "rehearsal metadata.bin");
+    const donorNotes = join(testDataDir, "original notes.txt");
+    const destinationNotes = join(testDataDir, "rehearsal notes.txt");
+    const sampleBytes = Buffer.from([0x42, 0x4d, 0x01, 0x02, 0x00, 0xc8, 0xfa]);
+    writeFileSync(donor, sampleBytes);
+    const source = new BackupRecoveryService({
+      backupRootPath, managedFiles: [
+        { id: "metadata", path: donor, required: true }, { id: "notes", path: donorNotes }
+      ]
+    });
+    const archive = source.createBackup("fixture_operator");
+    expect(archive.files[0]).toMatchObject({
+      sizeBytes: sampleBytes.length,
+      sha256: createHash("sha256").update(sampleBytes).digest("hex")
+    });
+
+    writeFileSync(donor, "Donor advanced after the checkpoint");
+    writeFileSync(destination, "Rehearsal target before restore");
+    writeFileSync(donorNotes, "Donor added notes after the checkpoint");
+    writeFileSync(destinationNotes, "Rehearsal notes marked for pruning");
+    const rehearsal = new BackupRecoveryService({
+      backupRootPath, managedFiles: [
+        { id: "metadata", path: destination, required: true }, { id: "notes", path: destinationNotes }
+      ]
+    });
+    const result = rehearsal.restoreBackup(archive.backupId, "fixture_operator", undefined, { pruneMissingFiles: true });
+    expect(result.restoredFileIds).toEqual(["metadata"]);
+    expect(result.deletedMissingFileIds).toEqual(["notes"]);
+    expect(readFileSync(destination)).toEqual(sampleBytes);
+    expect(readFileSync(donor, "utf8")).toBe("Donor advanced after the checkpoint");
+    expect(existsSync(destinationNotes)).toBe(false);
+    expect(readFileSync(donorNotes, "utf8")).toBe("Donor added notes after the checkpoint");
+  });
+
+  it("preserves all active files when a later archive artifact is missing", () => {
+    ensureDir(testDataDir);
+    const backupRootPath = join(testDataDir, "backups");
+    const state = join(testDataDir, "state.json");
+    const summary = join(testDataDir, "summary.json");
+    writeFileSync(state, '{"version":1}');
+    writeFileSync(summary, '{"entries":1}');
+    const recovery = new BackupRecoveryService({
+      backupRootPath,
+      managedFiles: [{ id: "state", path: state }, { id: "summary", path: summary }]
+    });
+    const backup = recovery.createBackup("fixture_operator");
+    const summaryArtifact = backup.files.find((entry) => entry.id === "summary")?.relativePath;
+    expect(summaryArtifact).toBeTruthy();
+    rmSync(join(backupRootPath, backup.backupId, summaryArtifact!));
+
+    writeFileSync(state, '{"version":2}');
+    writeFileSync(summary, '{"entries":2}');
+    expect(() => recovery.restoreBackup(backup.backupId, "fixture_operator"))
+      .toThrow("Backup artifact missing or unreadable for file summary");
+    expect(readFileSync(state, "utf8")).toBe('{"version":2}');
+    expect(readFileSync(summary, "utf8")).toBe('{"entries":2}');
+    expect(recovery.listBackups()).toHaveLength(1);
   });
 });
 

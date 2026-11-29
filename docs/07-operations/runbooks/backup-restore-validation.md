@@ -69,6 +69,10 @@ and ledger files.
 - Script: `npm run backup:restore -- --backupId=<id> --reason="restore_rehearsal"`
 - Expected output: restored file list and `restartRequired: true`.
 - Important: restart control-plane services before resuming writes after restore.
+- Restore checks all recorded artifacts before changing configured files.
+  The current configuration maps each artifact ID to its destination.
+  Keep the selected archive and destination directory stable during the
+  maintenance window. File replacement is atomic per destination.
 
 ## Verification
 
