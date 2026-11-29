@@ -51,6 +51,10 @@ API base URL:
 Persisted state:
 
 - The default file-backed state is stored under `./data` (mounted into `/app/data`).
+- Run one writer for the file-backed platform state. Each update flushes a
+  replacement snapshot before publishing it. If a write fails, later store
+  operations reload the last published snapshot. Use PostgreSQL for the
+  separate worker deployment.
 
 ## Production Notes
 

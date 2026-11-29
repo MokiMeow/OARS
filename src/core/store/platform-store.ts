@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { writeJsonAtomically } from "../../lib/atomic-file.js";
 import type {
   AlertRecord,
   ActionReceipt,
@@ -213,26 +213,32 @@ export interface PlatformStore {
 }
 
 export class FilePlatformStore implements PlatformStore {
-  private state: PersistedState;
+  private cachedState: PersistedState | undefined;
   private readonly dataProtectionService: DataProtectionService;
   private readonly filePath: string;
 
   constructor(filePath: string, dataProtectionService?: DataProtectionService) {
     this.filePath = filePath;
     this.dataProtectionService = dataProtectionService ?? new DataProtectionService();
-    this.state = this.load();
+    this.cachedState = this.load();
   }
 
   async close(): Promise<void> {
     // File-backed store holds no external resources.
   }
 
-  private load(): PersistedState {
-    if (!existsSync(this.filePath)) {
-      return structuredClone(defaultState);
-    }
+  private get state(): PersistedState {
+    return this.cachedState ??= this.load();
+  }
 
-    const raw = readFileSync(this.filePath, "utf8");
+  private load(): PersistedState {
+    let raw: string;
+    try {
+      raw = readFileSync(this.filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return structuredClone(defaultState);
+      throw error;
+    }
     const parsed = JSON.parse(raw) as Partial<PersistedState>;
     const restoredActions = (parsed.actions ?? []).map((action) => ({
       ...action,
@@ -274,41 +280,34 @@ export class FilePlatformStore implements PlatformStore {
     };
   }
 
-  private persist(atomic = false): void {
-    const folder = dirname(this.filePath);
-    if (!existsSync(folder)) {
-      mkdirSync(folder, { recursive: true });
-    }
-    const protectedState: PersistedState = {
-      ...this.state,
-      actions: this.state.actions.map((action) => ({
-        ...action,
-        input: this.dataProtectionService.protect(action.input) as Record<string, unknown>
-      })),
-      securityEvents: this.state.securityEvents.map((event) => ({
-        ...event,
-        payload: this.dataProtectionService.protect(event.payload) as Record<string, unknown>
-      })),
-      siemDeadLetters: this.state.siemDeadLetters.map((deadLetter) => ({
-        ...deadLetter,
-        payload: this.dataProtectionService.protect(deadLetter.payload) as Record<string, unknown>
-      })),
-      evidenceNodes: this.state.evidenceNodes.map((node) => ({
-        ...node,
-        payload: this.dataProtectionService.protect(node.payload) as Record<string, unknown>
-      }))
-    };
-    const contents = JSON.stringify(protectedState, null, 2);
-    if (!atomic) {
-      writeFileSync(this.filePath, contents, "utf8");
-      return;
-    }
-    const temporaryPath = `${this.filePath}.${randomUUID()}.tmp`;
+  private persist(): void {
     try {
-      writeFileSync(temporaryPath, contents, { encoding: "utf8", flag: "wx", mode: 0o600 });
-      renameSync(temporaryPath, this.filePath);
-    } finally {
-      rmSync(temporaryPath, { force: true });
+      const state = this.state;
+      const protectedState: PersistedState = {
+        ...state,
+        actions: state.actions.map((action) => ({
+          ...action,
+          input: this.dataProtectionService.protect(action.input) as Record<string, unknown>
+        })),
+        securityEvents: state.securityEvents.map((event) => ({
+          ...event,
+          payload: this.dataProtectionService.protect(event.payload) as Record<string, unknown>
+        })),
+        siemDeadLetters: state.siemDeadLetters.map((deadLetter) => ({
+          ...deadLetter,
+          payload: this.dataProtectionService.protect(deadLetter.payload) as Record<string, unknown>
+        })),
+        evidenceNodes: state.evidenceNodes.map((node) => ({
+          ...node,
+          payload: this.dataProtectionService.protect(node.payload) as Record<string, unknown>
+        }))
+      };
+      mkdirSync(dirname(this.filePath), { recursive: true });
+      writeJsonAtomically(this.filePath, protectedState);
+    } catch (error) {
+      // A later operation must start from the last published state.
+      this.cachedState = undefined;
+      throw error;
     }
   }
 
@@ -424,12 +423,7 @@ export class FilePlatformStore implements PlatformStore {
       }
       return candidate;
     });
-    try {
-      this.persist(true);
-    } catch (error) {
-      this.state.policies = previous;
-      throw error;
-    }
+    this.persist();
     return { policy, previousPublishedPolicyId: active?.id ?? null };
   }
 
@@ -865,14 +859,8 @@ export class FilePlatformStore implements PlatformStore {
   }
 
   private writeIdempotencyRecords(records: IdempotencyRecord[]): void {
-    const previous = this.state.idempotencyRecords;
     this.state.idempotencyRecords = records;
-    try {
-      this.persist(true);
-    } catch (error) {
-      this.state.idempotencyRecords = previous;
-      throw error;
-    }
+    this.persist();
   }
 
   async pruneIdempotencyRecords(olderThanIso: string): Promise<number> {
