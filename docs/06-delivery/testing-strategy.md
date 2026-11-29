@@ -24,10 +24,18 @@
 - Receipt schema backward compatibility
 - Open profile conformance checks (`npm run conformance`)
 
-### Optional Docker-Backed Tests
+### Optional PostgreSQL Integration Tests
 
 - Postgres-backed integration tests are available but skipped by default.
 - Run them with `npm run test:docker` (requires Docker Engine running).
+- For an existing disposable local cluster, set `OARS_TEST_POSTGRES_URL` to a
+  PostgreSQL connection URL such as `postgres://fixture@127.0.0.1:55432/postgres`
+  and run `npm test -- tests/postgres-api.test.ts tests/backplane-postgres-api.test.ts`.
+  The URL requires a literal loopback address, an explicit port and the
+  `postgres` maintenance database. Use a fixture role with `CREATEDB`.
+  Each test creates a fresh database and drops it after closing its connection
+  pools. If the runner is forcibly stopped, a generated `oars_test_*`
+  database can remain in the disposable cluster.
 
 4. Security Tests
 - Authentication and authorization bypass attempts

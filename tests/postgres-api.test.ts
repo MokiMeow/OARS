@@ -1,8 +1,8 @@
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { describe, expect, it } from "vitest";
-import { GenericContainer, Wait } from "testcontainers";
+import { expect, it } from "vitest";
+import { describePostgres, startPostgresFixture } from "./postgres-fixture.js";
 import { buildServer } from "../src/api/server.js";
 import { createPlatformContext } from "../src/core/services/platform-context.js";
 import { createId } from "../src/lib/id.js";
@@ -11,8 +11,6 @@ import type { PlatformContextOptions } from "../src/core/services/platform-conte
 const adminAuthHeader = {
   authorization: "Bearer dev_admin_token"
 };
-
-const describeDocker = process.env.OARS_DOCKER_TESTS === "1" ? describe : describe.skip;
 
 function cleanup(paths: string[]): void {
   for (const path of paths) {
@@ -47,26 +45,14 @@ function createTestServer(options?: PlatformContextOptions) {
   };
 }
 
-describeDocker("OARS API (Postgres store)", () => {
-  it("executes action flow and verifies receipts end-to-end", async () => {
-    const postgres = await new GenericContainer("postgres:16-alpine")
-      .withExposedPorts(5432)
-      .withEnvironment({
-        POSTGRES_PASSWORD: "postgres",
-        POSTGRES_USER: "postgres",
-        POSTGRES_DB: "oars"
-      })
-      .withWaitStrategy(Wait.forListeningPorts())
-      .start();
-
-    const host = postgres.getHost();
-    const port = postgres.getMappedPort(5432);
-    const postgresUrl = `postgres://postgres:postgres@${host}:${port}/oars`;
-
+describePostgres("OARS API (Postgres store)", () => {
+  it("executes action flow and verifies receipts end-to-end", async ({ onTestFinished }) => {
+    const postgres = await startPostgresFixture();
+    onTestFinished(postgres.stop);
     const { app, baseDir } = createTestServer({
-        storeMode: "postgres",
-        postgresUrl
-      });
+      storeMode: "postgres",
+      postgresUrl: postgres.url
+    });
 
     try {
       const requestPolicy = (method: "GET" | "POST", url: string, payload?: { tenantId: string; version: string; rules: unknown[] }) =>
@@ -173,9 +159,11 @@ describeDocker("OARS API (Postgres store)", () => {
       const replayBody = replay.json() as { actionId: string };
       expect(replayBody.actionId).toBe(actionBody.actionId);
     } finally {
-      await app.close();
-      await postgres.stop();
-      cleanup([baseDir]);
+      try {
+        await app.close();
+      } finally {
+        cleanup([baseDir]);
+      }
     }
   }, 120_000);
 });
