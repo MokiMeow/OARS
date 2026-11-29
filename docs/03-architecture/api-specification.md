@@ -186,6 +186,19 @@ changes together. The single-process file store replaces its state file in
 one operation. Rollback returns the policy that was active immediately before
 the switch in `previousPublishedPolicyId`.
 
+### Preview policy changes
+
+`POST /v1/policies/compare` requires `policies:read` and access to the tenant.
+Send `tenantId`, `candidatePolicyId` and 1 to 50 `cases`. Each case contains a
+unique `caseId` and the same action fields as policy simulation (`agentId`,
+`resource`, and optional `userId`, `context`, and `input`).
+
+The response identifies the active baseline and candidate versions, counts
+changed decisions, and lists each case's before-and-after decisions, matching
+rules and rationale. If no policy has been published, the baseline is the
+built-in policy. The comparison uses the same timestamp and risk for each pair
+and creates no actions, evidence or policy activation.
+
 Policy rule matching supports:
 
 - `toolIds`, `operations`, `targetContains`

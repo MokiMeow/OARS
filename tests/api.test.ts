@@ -1923,6 +1923,61 @@ describe("OARS API", () => {
     }
   });
 
+  it("compares a draft against the effective policy without publishing it", async () => {
+    const { app, dataFilePath, keyFilePath } = createTestServer();
+    try {
+      const draft = await app.inject({
+        method: "POST",
+        url: "/v1/policies",
+        headers: adminAuthHeader,
+        payload: {
+          tenantId: "tenant_alpha",
+          version: "preview-v2",
+          rules: [{ id: "review-ticket", description: "Approve new tickets", priority: 1, match: { operations: ["create_ticket"] }, decision: "approve" }]
+        }
+      });
+      expect(draft.statusCode).toBe(201);
+      const candidate: { id: string } = draft.json();
+      const cases = [
+        { caseId: "create", agentId: "fixture", userId: "synthetic-person", input: { note: "synthetic-private-note" }, resource: { toolId: "jira", operation: "create_ticket", target: "project:DEMO" } },
+        { caseId: "read", agentId: "fixture", resource: { toolId: "jira", operation: "get_ticket", target: "project:DEMO" } }
+      ];
+      const compare = (value: object, headers = operatorAuthHeader) => app.inject({
+        method: "POST", url: "/v1/policies/compare", headers, payload: value
+      });
+      const request = { tenantId: "tenant_alpha", candidatePolicyId: candidate.id, cases };
+      const persistedBefore = readFileSync(dataFilePath, "utf8");
+      const preview = await compare(request);
+      expect(preview.statusCode).toBe(200);
+      expect(preview.body).not.toContain("synthetic-person");
+      expect(preview.body).not.toContain("synthetic-private-note");
+      expect(readFileSync(dataFilePath, "utf8")).toBe(persistedBefore);
+      expect(preview.json()).toMatchObject({
+        candidate: { policySetId: candidate.id, policyVersion: "preview-v2" },
+        summary: { totalCases: 2, changedDecisions: 1 },
+        results: [
+          { caseId: "create", before: { decision: "allow" }, after: { decision: "approve", ruleIds: ["review-ticket"] }, decisionChanged: true },
+          { caseId: "read", before: { decision: "allow" }, after: { decision: "allow" }, decisionChanged: false }
+        ]
+      });
+      const policy = await app.inject({ method: "GET", url: `/v1/policies/${candidate.id}`, headers: adminAuthHeader });
+      expect(policy.json().status).toBe("draft");
+      expect((await compare({ ...request, cases: [cases[0], cases[0]] })).statusCode).toBe(400);
+      expect((await compare({ ...request, candidatePolicyId: "missing" })).statusCode).toBe(404);
+      expect((await compare({ ...request, tenantId: "tenant_bravo" })).statusCode).toBe(404);
+      expect((await compare({ ...request, tenantId: "tenant_enterprise" })).statusCode).toBe(403);
+      const publish = await app.inject({ method: "POST", url: `/v1/policies/${candidate.id}/publish`, headers: adminAuthHeader });
+      expect(publish.statusCode).toBe(200);
+      expect((await compare(request)).json()).toMatchObject({
+        baseline: { policySetId: candidate.id },
+        summary: { changedDecisions: 0 }
+      });
+    } finally {
+      await app.close();
+      cleanup([dataFilePath, keyFilePath]);
+    }
+  });
+
   it("supports policy get and rollback with admin-only policy writes", async () => {
     const { app, dataFilePath, keyFilePath } = createTestServer();
     try {

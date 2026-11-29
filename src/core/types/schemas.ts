@@ -146,6 +146,16 @@ export const simulatePolicySchema = z.object({
   input: z.record(z.string(), z.unknown()).default({})
 });
 
+export const comparePoliciesSchema = z.strictObject({
+  tenantId: z.string().min(1),
+  candidatePolicyId: z.string().min(1),
+  cases: z.array(simulatePolicySchema.omit({ tenantId: true, policyId: true }).strict()
+    .extend({ caseId: z.string().min(1).max(80) })).min(1).max(50)
+}).refine(({ cases }) => new Set(cases.map(({ caseId }) => caseId)).size === cases.length, {
+  path: ["cases"],
+  message: "Case IDs must be unique."
+});
+
 export const verifyReceiptSchema = z
   .preprocess((input) => {
     if (!input || typeof input !== "object" || Array.isArray(input)) {

@@ -74,6 +74,28 @@ export class PolicyService {
 
   async evaluate(action: ActionRecord, risk: RiskContext, options?: { policyId?: string }): Promise<PolicyEvaluation> {
     const policy = await this.resolvePolicy(action.tenantId, options?.policyId);
+    return this.evaluatePolicy(policy, action, risk);
+  }
+
+  async comparePolicies(tenantId: string, candidate: PolicyDocument, cases: readonly { caseId: string; action: ActionRecord; risk: RiskContext }[]) {
+    if (candidate.tenantId !== tenantId || cases.some(({ action }) => action.tenantId !== tenantId)) {
+      throw new Error("Policy comparison must use a single tenant.");
+    }
+    const baseline = await this.resolvePolicy(tenantId);
+    const results = cases.map(({ caseId, action, risk }) => {
+      const before = this.evaluatePolicy(baseline, action, risk);
+      const after = this.evaluatePolicy(candidate, action, risk);
+      return { caseId, before, after, decisionChanged: before.decision !== after.decision };
+    });
+    return {
+      baseline: { policySetId: baseline.id, policyVersion: baseline.version },
+      candidate: { policySetId: candidate.id, policyVersion: candidate.version },
+      summary: { totalCases: results.length, changedDecisions: results.filter((result) => result.decisionChanged).length },
+      results
+    };
+  }
+
+  private evaluatePolicy(policy: PolicyDocument, action: ActionRecord, risk: RiskContext): PolicyEvaluation {
     const matched = policy.rules.find((rule) => this.matches(rule, action, risk));
 
     if (!matched) {
