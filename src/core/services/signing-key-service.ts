@@ -1,6 +1,6 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { withFileWriteLock, writeJsonAtomically } from "../../lib/atomic-json-file.js";
 import { createId } from "../../lib/id.js";
 import { nowIso } from "../../lib/time.js";
 
@@ -17,8 +17,6 @@ interface TenantKeyMaterial {
 interface KeyState {
   keys: TenantKeyMaterial[];
 }
-
-const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
 
 export class SigningKeyService {
   private readonly filePath: string;
@@ -81,63 +79,16 @@ export class SigningKeyService {
     };
   }
 
-  private persist(state: KeyState): void {
-    const temporaryPath = `${this.filePath}.${createId("tmp")}`;
-    const fd = openSync(temporaryPath, "wx", 0o600);
-    try {
-      try {
-        writeFileSync(fd, JSON.stringify(state, null, 2), "utf8");
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      for (let delay = 4; ; delay *= 2) {
-        try {
-          renameSync(temporaryPath, this.filePath);
-          return;
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (process.platform !== "win32" || delay > 32 ||
-              (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw error;
-          Atomics.wait(waitBuffer, 0, 0, delay);
-        }
-      }
-    } finally {
-      rmSync(temporaryPath, { force: true });
-    }
-  }
-
-  private withWriteLock<T>(mutate: (state: KeyState) => T): T {
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const lockPath = `${this.filePath}.lock`;
-    // Exclusive creation fences writers. A retained lock requires operator
-    // review, since a paused writer could still publish after a time-based steal.
-    for (let delay = 4; ; delay *= 2) {
-      try {
-        mkdirSync(lockPath, { mode: 0o700 });
-        break;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        if (delay > 64) throw new Error("Signing key store is locked.");
-        Atomics.wait(waitBuffer, 0, 0, delay);
-      }
-    }
-    try {
-      return mutate(this.load());
-    } finally {
-      rmdirSync(lockPath);
-    }
-  }
-
   getOrCreateTenantKey(tenantId: string): TenantKeyMaterial {
     const existing = this.load().keys.find((key) => key.tenantId === tenantId && key.status === "active");
     if (existing) return existing;
-    return this.withWriteLock((state) => {
+    return withFileWriteLock(this.filePath, "Signing key store", () => {
+      const state = this.load();
       const active = state.keys.find((key) => key.tenantId === tenantId && key.status === "active");
       if (active) return active;
       const key = this.generateKey(tenantId, nowIso());
       state.keys.push(key);
-      this.persist(state);
+      writeJsonAtomically(this.filePath, state);
       return key;
     });
   }
@@ -174,7 +125,8 @@ export class SigningKeyService {
     previousActiveKeyId: string | null;
     rotatedAt: string;
   } {
-    return this.withWriteLock((state) => {
+    return withFileWriteLock(this.filePath, "Signing key store", () => {
+      const state = this.load();
       const rotatedAt = nowIso();
       const existingActive = state.keys.find((key) => key.tenantId === tenantId && key.status === "active");
       if (existingActive) {
@@ -183,7 +135,7 @@ export class SigningKeyService {
       }
       const next = this.generateKey(tenantId, rotatedAt);
       state.keys.push(next);
-      this.persist(state);
+      writeJsonAtomically(this.filePath, state);
       return { newKeyId: next.keyId, previousActiveKeyId: existingActive?.keyId ?? null, rotatedAt };
     });
   }

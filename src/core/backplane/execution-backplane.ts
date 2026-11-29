@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { withFileWriteLock, writeJsonAtomically } from "../../lib/atomic-json-file.js";
 import { nowIso } from "../../lib/time.js";
 import { createId } from "../../lib/id.js";
 import type { Pool as PgPool } from "pg";
@@ -46,18 +47,31 @@ function safeParseInt(value: string | undefined, fallback: number, min: number):
   return parsed;
 }
 
-function ensureDir(path: string): void {
-  const dir = dirname(path);
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
-  }
+type NewJob = Pick<ExecutionJobRecord, "tenantId" | "actionId" | "requestId">;
+type FileQueueState = { jobs: ExecutionJobRecord[] };
+
+function createJob(action: NewJob, maxAttempts: number): ExecutionJobRecord {
+  const now = nowIso();
+  return {
+    id: createId("job"),
+    tenantId: action.tenantId,
+    actionId: action.actionId,
+    requestId: action.requestId,
+    status: "pending",
+    attemptCount: 0,
+    maxAttempts,
+    availableAt: now,
+    lockedAt: null,
+    lockedBy: null,
+    lastError: null,
+    createdAt: now,
+    updatedAt: now
+  };
 }
 
-function atomicWriteJson(path: string, data: unknown): void {
-  ensureDir(path);
-  const tmp = `${path}.${createId("tmp")}`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-  renameSync(tmp, path);
+function checkJobTenant(job: ExecutionJobRecord, action: NewJob): ExecutionJobRecord {
+  if (job.tenantId !== action.tenantId) throw new Error("Execution job does not match the submitting tenant.");
+  return job;
 }
 
 export class FileExecutionBackplane implements ExecutionBackplane {
@@ -76,38 +90,23 @@ export class FileExecutionBackplane implements ExecutionBackplane {
     return this.lockTimeoutSeconds * 1000;
   }
 
-  async enqueue(action: { tenantId: string; actionId: string; requestId: string }): Promise<ExecutionJobRecord> {
-    const state = this.load();
-    const existing = state.jobs.find(
-      (job) => job.actionId === action.actionId && (job.status === "pending" || job.status === "running")
-    );
-    if (existing) {
-      return existing;
-    }
-
-    const now = nowIso();
-    const job: ExecutionJobRecord = {
-      id: createId("job"),
-      tenantId: action.tenantId,
-      actionId: action.actionId,
-      requestId: action.requestId,
-      status: "pending",
-      attemptCount: 0,
-      maxAttempts: this.maxAttempts,
-      availableAt: now,
-      lockedAt: null,
-      lockedBy: null,
-      lastError: null,
-      createdAt: now,
-      updatedAt: now
-    };
-    state.jobs.push(job);
-    this.save(state);
-    return job;
+  async enqueue(action: NewJob): Promise<ExecutionJobRecord> {
+    return this.withState((state) => {
+      const existing = state.jobs.find((job) => job.actionId === action.actionId &&
+        (job.status === "pending" || job.status === "running"));
+      if (existing) return checkJobTenant(existing, action);
+      const job = createJob(action, this.maxAttempts);
+      state.jobs.push(job);
+      this.save(state);
+      return job;
+    });
   }
 
   async claim(workerId: string, limit: number): Promise<ExecutionJobRecord[]> {
-    const state = this.load();
+    return this.withState((state) => this.claimPending(state, workerId, limit));
+  }
+
+  private claimPending(state: FileQueueState, workerId: string, limit: number): ExecutionJobRecord[] {
     const now = Date.now();
     const lockCutoff = now - this.leaseDurationMs;
     let expired = false;
@@ -148,7 +147,7 @@ export class FileExecutionBackplane implements ExecutionBackplane {
     return claimed;
   }
 
-  private findOwnedJob(state: { jobs: ExecutionJobRecord[] }, lease: ExecutionLease): ExecutionJobRecord | undefined {
+  private findOwnedJob(state: FileQueueState, lease: ExecutionLease): ExecutionJobRecord | undefined {
     const cutoff = Date.now() - this.leaseDurationMs;
     return state.jobs.find((job) => job.id === lease.id && job.status === "running" &&
       job.lockedBy !== null && job.lockedBy === lease.lockedBy && job.attemptCount === lease.attemptCount &&
@@ -156,63 +155,73 @@ export class FileExecutionBackplane implements ExecutionBackplane {
   }
 
   async renew(lease: ExecutionLease): Promise<boolean> {
-    const state = this.load();
-    const job = this.findOwnedJob(state, lease);
-    if (!job) return false;
-    job.lockedAt = job.updatedAt = nowIso();
-    this.save(state);
-    return true;
+    return this.withState((state) => {
+      const job = this.findOwnedJob(state, lease);
+      if (!job) return false;
+      job.lockedAt = job.updatedAt = nowIso();
+      this.save(state);
+      return true;
+    });
   }
 
   async complete(lease: ExecutionLease): Promise<boolean> {
-    const state = this.load();
-    const job = this.findOwnedJob(state, lease);
-    if (!job) return false;
-    job.status = "succeeded";
-    job.lockedAt = null;
-    job.lockedBy = null;
-    job.updatedAt = nowIso();
-    this.save(state);
-    return true;
+    return this.withState((state) => {
+      const job = this.findOwnedJob(state, lease);
+      if (!job) return false;
+      job.status = "succeeded";
+      job.lockedAt = null;
+      job.lockedBy = null;
+      job.updatedAt = nowIso();
+      this.save(state);
+      return true;
+    });
   }
 
   async fail(lease: ExecutionLease, error: string, retryDelaySeconds: number): Promise<ExecutionJobRecord | null> {
-    const state = this.load();
-    const job = this.findOwnedJob(state, lease);
-    if (!job) return null;
-    job.lastError = error;
-    job.lockedAt = null;
-    job.lockedBy = null;
-    job.updatedAt = nowIso();
+    return this.withState((state) => {
+      const job = this.findOwnedJob(state, lease);
+      if (!job) return null;
+      job.lastError = error;
+      job.lockedAt = null;
+      job.lockedBy = null;
+      job.updatedAt = nowIso();
 
-    if (job.attemptCount >= job.maxAttempts) {
-      job.status = "dead";
-    } else {
-      job.status = "pending";
-      job.availableAt = new Date(Date.now() + Math.max(0, retryDelaySeconds) * 1000).toISOString();
-    }
-
-    this.save(state);
-    return job;
-  }
-
-  private load(): { jobs: ExecutionJobRecord[] } {
-    try {
-      if (!existsSync(this.filePath)) {
-        return { jobs: [] };
+      if (job.attemptCount >= job.maxAttempts) {
+        job.status = "dead";
+      } else {
+        job.status = "pending";
+        job.availableAt = new Date(Date.now() + Math.max(0, retryDelaySeconds) * 1000).toISOString();
       }
-      const raw = readFileSync(this.filePath, "utf8");
-      const parsed = JSON.parse(raw) as unknown;
-      if (!parsed || typeof parsed !== "object") return { jobs: [] };
-      const jobs = (parsed as { jobs?: unknown }).jobs;
-      return { jobs: Array.isArray(jobs) ? (jobs as ExecutionJobRecord[]) : [] };
-    } catch {
-      return { jobs: [] };
-    }
+
+      this.save(state);
+      return job;
+    });
   }
 
-  private save(state: { jobs: ExecutionJobRecord[] }): void {
-    atomicWriteJson(this.filePath, state);
+  private load(): FileQueueState {
+    let raw: string;
+    try {
+      raw = readFileSync(this.filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { jobs: [] };
+      throw error;
+    }
+    let state: Partial<FileQueueState> | null;
+    try {
+      state = JSON.parse(raw) as Partial<FileQueueState> | null;
+    } catch {
+      throw new Error("Execution queue file contains invalid JSON.");
+    }
+    if (!Array.isArray(state?.jobs)) throw new Error("Execution queue file must contain a jobs array.");
+    return { jobs: state.jobs };
+  }
+
+  private save(state: FileQueueState): void {
+    writeJsonAtomically(this.filePath, state);
+  }
+
+  private withState<T>(update: (state: FileQueueState) => T): T {
+    return withFileWriteLock(this.filePath, "Execution queue file", () => update(this.load()));
   }
 }
 
@@ -237,54 +246,40 @@ export class PostgresExecutionBackplane implements ExecutionBackplane {
     await this.pool.end();
   }
 
-  async enqueue(action: { tenantId: string; actionId: string; requestId: string }): Promise<ExecutionJobRecord> {
-    const inflight = await this.pool.query<PgRow<ExecutionJobRecord>>(
-      "SELECT data FROM oars_execution_jobs WHERE action_id=$1 AND status IN ('pending','running') LIMIT 1",
-      [action.actionId]
-    );
-    const existing = inflight.rows[0]?.data;
-    if (existing) {
-      return existing;
+  async enqueue(action: NewJob): Promise<ExecutionJobRecord> {
+    const client = await this.pool.connect();
+    try {
+      // Resolve an existing active job after acquiring the lock so this query
+      // sees the committed write of any preceding enqueuer for this action.
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      const scope = JSON.stringify(["oars.execution.enqueue", action.actionId]);
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [scope]);
+      const inflight = await client.query<PgRow<ExecutionJobRecord>>(
+        `SELECT data FROM oars_execution_jobs WHERE action_id=$1
+         AND status IN ('pending','running') ORDER BY created_at ASC, id ASC LIMIT 1`,
+        [action.actionId]
+      );
+      const existing = inflight.rows[0]?.data;
+      if (existing) {
+        checkJobTenant(existing, action);
+        await client.query("COMMIT");
+        return existing;
+      }
+
+      const job = createJob(action, this.maxAttempts);
+      await client.query(
+        `INSERT INTO oars_execution_jobs (id, tenant_id, action_id, request_id, status, attempt_count, max_attempts, available_at, locked_at, locked_by, last_error, created_at, updated_at, data)
+         VALUES ($1,$2,$3,$4,'pending',0,$5,$6,NULL,NULL,NULL,$6,$6,$7::jsonb)`,
+        [job.id, job.tenantId, job.actionId, job.requestId, job.maxAttempts, new Date(job.createdAt), JSON.stringify(job)]
+      );
+      await client.query("COMMIT");
+      return job;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
     }
-
-    const now = nowIso();
-    const job: ExecutionJobRecord = {
-      id: createId("job"),
-      tenantId: action.tenantId,
-      actionId: action.actionId,
-      requestId: action.requestId,
-      status: "pending",
-      attemptCount: 0,
-      maxAttempts: this.maxAttempts,
-      availableAt: now,
-      lockedAt: null,
-      lockedBy: null,
-      lastError: null,
-      createdAt: now,
-      updatedAt: now
-    };
-
-    await this.pool.query(
-      `INSERT INTO oars_execution_jobs (id, tenant_id, action_id, request_id, status, attempt_count, max_attempts, available_at, locked_at, locked_by, last_error, created_at, updated_at, data)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb)`,
-      [
-        job.id,
-        job.tenantId,
-        job.actionId,
-        job.requestId,
-        job.status,
-        job.attemptCount,
-        job.maxAttempts,
-        new Date(Date.parse(job.availableAt)),
-        null,
-        null,
-        null,
-        new Date(Date.parse(job.createdAt)),
-        new Date(Date.parse(job.updatedAt)),
-        JSON.stringify(job)
-      ]
-    );
-    return job;
   }
 
   get leaseDurationMs(): number {

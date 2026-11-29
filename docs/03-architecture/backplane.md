@@ -22,6 +22,18 @@ When `OARS_BACKPLANE_MODE=queue`:
 
 - The backplane provides *at-least-once* processing under worker crashes. Connectors should be idempotent where possible.
 - Retry behavior is controlled via `OARS_BACKPLANE_MAX_ATTEMPTS` and `OARS_BACKPLANE_RETRY_DELAY_SECONDS`.
+- Concurrent enqueue of the same action reuses one pending or running job for
+  its tenant. A mismatched tenant receives an error. Upgrade all enqueuers
+  together to use the same queue locking protocol. Historical duplicate jobs
+  in a local queue require reconciliation before retrying.
+- In file mode, the API and worker must use the same queue path on a filesystem
+  that provides exclusive directory creation and atomic replacement. A
+  malformed queue file blocks operations and remains available for recovery.
+  If a process leaves `<queue-file>.lock` after an abrupt stop, quiesce both
+  processes before reviewing the saved queue and clearing the empty lock.
+  Use the same PostgreSQL platform store for a separate API and worker. The
+  local queue lock protects queue records, while action records use that
+  platform store.
 - A claim gives the worker a lease for one attempt. The worker renews its
   leases while processing a batch. A worker can settle only its current
   unexpired attempt, even when worker identifiers are reused.

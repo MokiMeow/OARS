@@ -1,8 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { FileExecutionBackplane } from "../src/core/backplane/execution-backplane.js";
+import { promisify } from "node:util";
+import { FileExecutionBackplane, type ExecutionJobRecord } from "../src/core/backplane/execution-backplane.js";
+
+const run = promisify(execFile);
 
 describe("FileExecutionBackplane", () => {
   it("enqueues, claims, completes, and enforces inflight idempotency", async () => {
@@ -41,6 +45,62 @@ describe("FileExecutionBackplane", () => {
       expect(second).toHaveLength(1);
       const updated = await backplane.fail(second[0]!, "boom2", 0);
       expect(updated?.status).toBe("dead");
+    } finally {
+      rmSync(baseDir, { force: true, recursive: true });
+    }
+  });
+
+  it("serializes enqueue and claim across independent processes", async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), "oars-backplane-processes-"));
+    const queuePath = join(baseDir, "queue.json");
+    const child = `
+      import { FileExecutionBackplane } from './src/core/backplane/execution-backplane.ts';
+      const [path, operation, actor, actionId] = process.argv.slice(1);
+      const queue = new FileExecutionBackplane(path);
+      const result = operation === 'enqueue'
+        ? await queue.enqueue({ tenantId: actor, actionId, requestId: 'fixture' })
+        : await queue.claim(actor, 1);
+      console.log(JSON.stringify(result));
+    `;
+    async function execute<T>(operation: string, actor: string, actionId = ""): Promise<T> {
+      const args = ["--import", "tsx", "--input-type=module", "-e", child, queuePath, operation, actor, actionId];
+      const { stdout } = await run(process.execPath, args, { timeout: 5000 });
+      return JSON.parse(stdout) as T;
+    }
+    try {
+      const inserted = await Promise.all([
+        execute<ExecutionJobRecord>("enqueue", "tenant-a", "same-action"),
+        execute<ExecutionJobRecord>("enqueue", "tenant-a", "same-action"),
+        execute<ExecutionJobRecord>("enqueue", "tenant-b", "other-action")
+      ]);
+      expect(inserted[0]?.id).toBe(inserted[1]?.id);
+      expect(inserted[2]?.id).not.toBe(inserted[0]?.id);
+      await expect(new FileExecutionBackplane(queuePath).enqueue({
+        tenantId: "tenant-b", actionId: "same-action", requestId: "fixture"
+      })).rejects.toThrow("Execution job does not match the submitting tenant.");
+      const claimed = (await Promise.all(["worker-a", "worker-b", "worker-c"].map((worker) =>
+        execute<ExecutionJobRecord[]>("claim", worker)
+      ))).flat();
+      expect(claimed.map(({ id }) => id).sort()).toEqual([...new Set(inserted.map(({ id }) => id))].sort());
+      expect(claimed.every((job) => job.attemptCount === 1)).toBe(true);
+    } finally {
+      rmSync(baseDir, { force: true, recursive: true });
+    }
+  });
+
+  it("preserves unreadable queue contents and fails closed on a retained writer lock", async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), "oars-backplane-locked-"));
+    const queuePath = join(baseDir, "queue.json");
+    const queue = new FileExecutionBackplane(queuePath);
+    const action = { tenantId: "tenant-a", actionId: "fixture-action", requestId: "fixture" };
+    try {
+      writeFileSync(queuePath, "{invalid", "utf8");
+      await expect(queue.enqueue(action)).rejects.toThrow("invalid JSON");
+      expect(readFileSync(queuePath, "utf8")).toBe("{invalid");
+      writeFileSync(queuePath, '{"jobs":[]}', "utf8");
+      mkdirSync(`${queuePath}.lock`);
+      await expect(queue.enqueue(action)).rejects.toThrow("Execution queue file is locked.");
+      expect(readFileSync(queuePath, "utf8")).toBe('{"jobs":[]}');
     } finally {
       rmSync(baseDir, { force: true, recursive: true });
     }
