@@ -29,7 +29,8 @@
 - Postgres-backed integration tests are available but skipped by default.
 - Run them with `npm run test:docker` using a local Docker Engine and the Docker CLI.
   Each suite starts the official `postgres:16-alpine` image, binds a dynamic port
-  on IPv4 loopback and waits for an authenticated SQL query. A fixture gets its
+  on IPv4 loopback, configures SCRAM-SHA-256 for TCP clients and waits for
+  an authenticated SQL query. A fixture gets its
   own password and container ID. The suite stops its container on completion.
   An interrupted run has a ten-minute container lifetime and automatic removal.
 - For an existing disposable local cluster, set `OARS_TEST_POSTGRES_URL` to a

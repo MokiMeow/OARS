@@ -14,6 +14,7 @@ it("uses a loopback port, checks database readiness and stops exactly its own co
       expect(args).toContain("--rm");
       expect(args).toContain("--init");
       expect(args).toContain("POSTGRES_PASSWORD");
+      expect(args).toContain("POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256");
       return container;
     }
     return args[0] === "port" ? "127.0.0.1:49173" : container;

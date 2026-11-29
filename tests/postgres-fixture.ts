@@ -61,7 +61,9 @@ export async function startDockerPostgres(docker = dockerCli, ready = waitForPos
   const password = randomUUID();
   const id = await docker([
     "run", "--detach", "--init", "--rm", "--publish", "127.0.0.1::5432",
-    "--label", "oars.fixture=postgres", "--env", "POSTGRES_PASSWORD", "--env", "POSTGRES_DB=oars",
+    "--label", "oars.fixture=postgres",
+    "--env", "POSTGRES_PASSWORD", "--env", "POSTGRES_DB=oars",
+    "--env", "POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256",
     // Bound the lifetime even if the test process disappears before its finally block runs.
     "postgres:16-alpine", "timeout", "-k", "5", "600", "docker-entrypoint.sh", "postgres"
   ], { ...process.env, POSTGRES_PASSWORD: password });
