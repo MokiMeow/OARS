@@ -1,6 +1,6 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
-import { withFileWriteLock, writeJsonAtomically } from "../../lib/atomic-json-file.js";
+import { withFileWriteLock, writeJsonAtomically } from "../../lib/atomic-file.js";
 import { createId } from "../../lib/id.js";
 import { nowIso } from "../../lib/time.js";
 

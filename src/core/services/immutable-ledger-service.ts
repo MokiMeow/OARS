@@ -1,5 +1,6 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { withFileWriteLock, writeFileAtomically } from "../../lib/atomic-file.js";
 import { canonicalStringify } from "../../lib/canonical-json.js";
 import { sha256Hex } from "../../lib/hash.js";
 import { createId } from "../../lib/id.js";
@@ -22,6 +23,14 @@ interface ImmutableLedgerEntry {
   payload: Record<string, unknown>;
 }
 
+interface LedgerSnapshot {
+  contents: string;
+  entries: ImmutableLedgerEntry[];
+}
+
+type HashedEntryFields = Pick<ImmutableLedgerEntry,
+  "sequence" | "tenantId" | "entityType" | "entityId" | "occurredAt" | "appendedAt" | "prevEntryHash" | "payloadHash">;
+
 function normalizeRecord(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return {};
@@ -29,14 +38,44 @@ function normalizeRecord(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-export class ImmutableLedgerService {
-  private readonly filePath: string;
-  private entries: ImmutableLedgerEntry[];
+function serializeEntries(entries: ImmutableLedgerEntry[]): string {
+  return entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
+}
 
-  constructor(filePath = process.env.OARS_IMMUTABLE_LEDGER_PATH ?? "data/immutable-ledger.ndjson") {
-    this.filePath = filePath;
-    this.entries = this.readEntriesFromDisk();
-    const startupVerification = this.validateEntries(this.entries);
+function hashEntry(entry: HashedEntryFields): string {
+  return sha256Hex(canonicalStringify({
+    sequence: entry.sequence, tenantId: entry.tenantId, entityType: entry.entityType, entityId: entry.entityId,
+    occurredAt: entry.occurredAt, appendedAt: entry.appendedAt, prevEntryHash: entry.prevEntryHash, payloadHash: entry.payloadHash
+  }));
+}
+
+function archiveIdentity(entry: ImmutableLedgerEntry): string {
+  // Retention can rebase sequence and link hashes. The original event stays
+  // identifiable across an interrupted prune and a later successful prune.
+  return JSON.stringify([
+    entry.entryId, entry.tenantId, entry.entityType, entry.entityId, entry.occurredAt, entry.appendedAt, entry.payloadHash
+  ]);
+}
+
+function extendFile(path: string, previous: string, next: ImmutableLedgerEntry[]): void {
+  writeFileAtomically(path, (fd) => {
+    writeFileSync(fd, previous, "utf8");
+    if (previous.length > 0 && !previous.endsWith("\n")) writeFileSync(fd, "\n", "utf8");
+    writeFileSync(fd, serializeEntries(next), "utf8");
+  });
+}
+
+export class ImmutableLedgerService {
+  private readonly storagePath: string;
+
+  constructor(private readonly filePath = process.env.OARS_IMMUTABLE_LEDGER_PATH ?? "data/immutable-ledger.ndjson") {
+    try {
+      this.storagePath = realpathSync(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      this.storagePath = resolve(filePath);
+    }
+    const startupVerification = this.verifyIntegrity();
     if (!startupVerification.isValid) {
       throw new Error(
         `Immutable ledger verification failed on startup: ${startupVerification.errors.join("; ")}`
@@ -69,7 +108,7 @@ export class ImmutableLedgerService {
     limit = 100,
     beforeSequence?: number
   ): { items: ImmutableLedgerEntry[]; total: number } {
-    const filtered = this.entries
+    const filtered = this.readVerified().entries
       .filter((entry) => entry.tenantId === tenantId)
       .filter((entry) => (beforeSequence ? entry.sequence < beforeSequence : true))
       .sort((a, b) => b.sequence - a.sequence);
@@ -86,10 +125,11 @@ export class ImmutableLedgerService {
     lastSequence: number;
     lastEntryHash: string | null;
   } {
-    const last = this.entries.at(-1);
+    const { entries } = this.readVerified();
+    const last = entries.at(-1);
     return {
       path: this.filePath,
-      totalEntries: this.entries.length,
+      totalEntries: entries.length,
       lastSequence: last?.sequence ?? 0,
       lastEntryHash: last?.entryHash ?? null
     };
@@ -102,15 +142,22 @@ export class ImmutableLedgerService {
     lastEntryHash: string | null;
     errors: string[];
   } {
-    const entriesFromDisk = this.readEntriesFromDisk();
-    const validation = this.validateEntries(entriesFromDisk);
-    return {
-      isValid: validation.isValid,
-      checkedEntries: entriesFromDisk.length,
-      lastSequence: entriesFromDisk.at(-1)?.sequence ?? 0,
-      lastEntryHash: entriesFromDisk.at(-1)?.entryHash ?? null,
-      errors: validation.errors
-    };
+    try {
+      const { entries } = this.readSnapshot(this.storagePath);
+      const validation = this.validateEntries(entries);
+      return {
+        isValid: validation.isValid,
+        checkedEntries: entries.length,
+        lastSequence: entries.at(-1)?.sequence ?? 0,
+        lastEntryHash: entries.at(-1)?.entryHash ?? null,
+        errors: validation.errors
+      };
+    } catch {
+      return {
+        isValid: false, checkedEntries: 0, lastSequence: 0, lastEntryHash: null,
+        errors: ["Immutable ledger could not be read or parsed."]
+      };
+    }
   }
 
   pruneTenantEntries(
@@ -131,10 +178,13 @@ export class ImmutableLedgerService {
     const safeRetentionDays = Math.max(1, retentionDays);
     const cutoffMs = nowMs - safeRetentionDays * 24 * 60 * 60 * 1000;
     const cutoffTime = new Date(cutoffMs).toISOString();
+    return withFileWriteLock(this.storagePath, "Immutable ledger", () => this.pruneBefore(tenantId, cutoffTime, cutoffMs));
+  }
 
+  private pruneBefore(tenantId: string, cutoffTime: string, cutoffMs: number) {
     const prune: ImmutableLedgerEntry[] = [];
     const keep: ImmutableLedgerEntry[] = [];
-    for (const entry of this.entries) {
+    for (const entry of this.readVerified().entries) {
       const occurredMs = Date.parse(entry.occurredAt);
       const shouldPrune =
         entry.tenantId === tenantId && !Number.isNaN(occurredMs) && occurredMs < cutoffMs;
@@ -145,23 +195,27 @@ export class ImmutableLedgerService {
       }
     }
 
-    const archivePath = `${this.filePath}.archive.ndjson`;
+    const archivePath = `${this.storagePath}.archive.ndjson`;
     if (prune.length > 0) {
-      this.ensureParentFolder();
-      for (const entry of prune) {
-        appendFileSync(archivePath, `${JSON.stringify(entry)}\n`, "utf8");
+      // Publish the archive first. If the second publication is interrupted,
+      // retry can recognize the same entries while the live chain is intact.
+      const archive = this.readSnapshot(archivePath);
+      if (archive.entries.some((entry) => hashEntry(entry) !== entry.entryHash ||
+          sha256Hex(canonicalStringify(entry.payload)) !== entry.payloadHash)) {
+        throw new Error("Immutable ledger archive verification failed.");
       }
+      const archived = new Set(archive.entries.map(archiveIdentity));
+      const missing = prune.filter((entry) => !archived.has(archiveIdentity(entry)));
+      if (missing.length > 0) extendFile(archivePath, archive.contents, missing);
+      const rebuilt = this.rebuildEntries(keep);
+      writeFileAtomically(this.storagePath, (fd) => writeFileSync(fd, serializeEntries(rebuilt), "utf8"));
     }
-
-    const rebuilt = this.rebuildEntries(keep);
-    writeFileSync(this.filePath, rebuilt.map((entry) => JSON.stringify(entry)).join("\n") + (rebuilt.length ? "\n" : ""), "utf8");
-    this.entries = rebuilt;
 
     return {
       tenantId,
       cutoffTime,
       prunedCount: prune.length,
-      remainingCount: rebuilt.filter((entry) => entry.tenantId === tenantId).length,
+      remainingCount: keep.filter((entry) => entry.tenantId === tenantId).length,
       archivePath
     };
   }
@@ -173,23 +227,24 @@ export class ImmutableLedgerService {
     occurredAt: string,
     payload: Record<string, unknown>
   ): ImmutableLedgerEntry {
-    const previous = this.entries.at(-1);
+    return withFileWriteLock(this.storagePath, "Immutable ledger", () =>
+      this.appendLocked(entityType, tenantId, entityId, occurredAt, payload));
+  }
+
+  private appendLocked(
+    entityType: LedgerEntityType,
+    tenantId: string,
+    entityId: string,
+    occurredAt: string,
+    payload: Record<string, unknown>
+  ): ImmutableLedgerEntry {
+    const snapshot = this.readVerified();
+    const previous = snapshot.entries.at(-1);
     const sequence = (previous?.sequence ?? 0) + 1;
     const appendedAt = nowIso();
     const prevEntryHash = previous?.entryHash ?? null;
     const payloadHash = sha256Hex(canonicalStringify(payload));
-    const entryHash = sha256Hex(
-      canonicalStringify({
-        sequence,
-        tenantId,
-        entityType,
-        entityId,
-        occurredAt,
-        appendedAt,
-        prevEntryHash,
-        payloadHash
-      })
-    );
+    const entryHash = hashEntry({ sequence, tenantId, entityType, entityId, occurredAt, appendedAt, prevEntryHash, payloadHash });
 
     const entry: ImmutableLedgerEntry = {
       entryId: createId("ldg"),
@@ -205,48 +260,54 @@ export class ImmutableLedgerService {
       payload
     };
 
-    this.ensureParentFolder();
-    appendFileSync(this.filePath, `${JSON.stringify(entry)}\n`, "utf8");
-    this.entries.push(entry);
+    extendFile(this.storagePath, snapshot.contents, [entry]);
     return entry;
   }
 
-  private ensureParentFolder(): void {
-    const parent = dirname(this.filePath);
-    if (!existsSync(parent)) {
-      mkdirSync(parent, { recursive: true });
+  private readVerified(): LedgerSnapshot {
+    const snapshot = this.readSnapshot(this.storagePath);
+    const validation = this.validateEntries(snapshot.entries);
+    if (!validation.isValid) {
+      throw new Error(`Immutable ledger integrity check failed: ${validation.errors.join("; ")}`);
     }
+    return snapshot;
   }
 
-  private readEntriesFromDisk(): ImmutableLedgerEntry[] {
-    if (!existsSync(this.filePath)) {
-      return [];
+  private readSnapshot(path: string): LedgerSnapshot {
+    let contents: string;
+    try {
+      contents = readFileSync(path, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { contents: "", entries: [] };
+      throw error;
     }
-
-    const lines = readFileSync(this.filePath, "utf8")
-      .split("\n")
-      .map((line) => line.trim())
-      .filter(Boolean);
     const entries: ImmutableLedgerEntry[] = [];
-    for (const line of lines) {
-      const parsed = JSON.parse(line) as Partial<ImmutableLedgerEntry>;
-      const payload = normalizeRecord(parsed.payload);
-      entries.push({
-        entryId: parsed.entryId ?? createId("ldg_unknown"),
-        sequence: parsed.sequence ?? 0,
-        tenantId: parsed.tenantId ?? "",
-        entityType: parsed.entityType === "security_event" ? "security_event" : "receipt",
-        entityId: parsed.entityId ?? "",
-        occurredAt: parsed.occurredAt ?? "",
-        appendedAt: parsed.appendedAt ?? "",
-        prevEntryHash: parsed.prevEntryHash ?? null,
-        payloadHash: parsed.payloadHash ?? "",
-        entryHash: parsed.entryHash ?? "",
-        payload
-      });
+    try {
+      for (const line of contents.split("\n").filter((value) => value.trim())) {
+        entries.push(this.parseEntry(line));
+      }
+    } catch {
+      throw new Error("Immutable ledger contains an invalid record.");
     }
+    entries.sort((a, b) => a.sequence - b.sequence);
+    return { contents, entries };
+  }
 
-    return entries.sort((a, b) => a.sequence - b.sequence);
+  private parseEntry(line: string): ImmutableLedgerEntry {
+    const parsed = JSON.parse(line) as Partial<ImmutableLedgerEntry>;
+    return {
+      entryId: parsed.entryId ?? createId("ldg_unknown"),
+      sequence: parsed.sequence ?? 0,
+      tenantId: parsed.tenantId ?? "",
+      entityType: parsed.entityType === "security_event" ? "security_event" : "receipt",
+      entityId: parsed.entityId ?? "",
+      occurredAt: parsed.occurredAt ?? "",
+      appendedAt: parsed.appendedAt ?? "",
+      prevEntryHash: parsed.prevEntryHash ?? null,
+      payloadHash: parsed.payloadHash ?? "",
+      entryHash: parsed.entryHash ?? "",
+      payload: normalizeRecord(parsed.payload)
+    };
   }
 
   private validateEntries(entries: ImmutableLedgerEntry[]): { isValid: boolean; errors: string[] } {
@@ -275,18 +336,7 @@ export class ImmutableLedgerService {
         errors.push(`Broken entry chain at sequence ${current.sequence}.`);
       }
 
-      const recomputedEntryHash = sha256Hex(
-        canonicalStringify({
-          sequence: current.sequence,
-          tenantId: current.tenantId,
-          entityType: current.entityType,
-          entityId: current.entityId,
-          occurredAt: current.occurredAt,
-          appendedAt: current.appendedAt,
-          prevEntryHash: current.prevEntryHash,
-          payloadHash: current.payloadHash
-        })
-      );
+      const recomputedEntryHash = hashEntry(current);
       if (recomputedEntryHash !== current.entryHash) {
         errors.push(`Entry hash mismatch at sequence ${current.sequence}.`);
       }
@@ -308,18 +358,7 @@ export class ImmutableLedgerService {
       const sequence = index + 1;
       const prevEntryHash = rebuilt[index - 1]?.entryHash ?? null;
       const payloadHash = sha256Hex(canonicalStringify(source.payload));
-      const entryHash = sha256Hex(
-        canonicalStringify({
-          sequence,
-          tenantId: source.tenantId,
-          entityType: source.entityType,
-          entityId: source.entityId,
-          occurredAt: source.occurredAt,
-          appendedAt: source.appendedAt,
-          prevEntryHash,
-          payloadHash
-        })
-      );
+      const entryHash = hashEntry({ ...source, sequence, prevEntryHash, payloadHash });
       rebuilt.push({
         ...source,
         sequence,

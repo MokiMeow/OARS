@@ -5,11 +5,15 @@ import { createId } from "./id.js";
 const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
 
 export function writeJsonAtomically(path: string, data: unknown): void {
+  writeFileAtomically(path, (fd) => writeFileSync(fd, JSON.stringify(data, null, 2), "utf8"));
+}
+
+export function writeFileAtomically(path: string, write: (fd: number) => void): void {
   const temporaryPath = `${path}.${createId("tmp")}`;
   const fd = openSync(temporaryPath, "wx", 0o600);
   try {
     try {
-      writeFileSync(fd, JSON.stringify(data, null, 2), "utf8");
+      write(fd);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -30,6 +34,7 @@ export function writeJsonAtomically(path: string, data: unknown): void {
   }
 }
 
+/** Holds an exclusive local lock for the synchronous mutation. */
 export function withFileWriteLock<T>(path: string, storeName: string, write: () => T): T {
   mkdirSync(dirname(path), { recursive: true });
   const lock = `${path}.lock`;

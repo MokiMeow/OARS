@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { withFileWriteLock, writeJsonAtomically } from "../../lib/atomic-json-file.js";
+import { withFileWriteLock, writeJsonAtomically } from "../../lib/atomic-file.js";
 import { nowIso } from "../../lib/time.js";
 import { createId } from "../../lib/id.js";
 import type { Pool as PgPool } from "pg";

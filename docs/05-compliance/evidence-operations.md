@@ -43,6 +43,24 @@ Define how OARS continuously produces high-quality, audit-ready evidence.
 - Control coverage threshold check
 - Duplicate and stale artifact detection
 
+## Local ledger publication and recovery
+
+Give API and worker processes the same ledger path on one host. The ledger uses
+an exclusive writer directory and atomically replaces a flushed NDJSON
+snapshot. Readers can validate the last published file while another process
+stages an update. Keep the ledger on a local filesystem and coordinate upgrades
+so every writer uses the lock.
+Append cost grows with the size of the active file, which is copied on each
+publication. Retention moves older entries to a separate archive.
+
+Retention publishes the archive before replacing the live ledger. A retry
+recognizes records already archived when the first publication completed.
+If a writer stops abruptly, quiesce all ledger writers, verify the published
+ledger and archive, and preserve any adjacent temporary file for local review.
+Once the stopped writer is confirmed, clear its empty `<ledger>.lock` directory
+and retry. Standalone archive file hashes can be recorded independently when
+an audit needs to verify the exact archived bytes.
+
 ## Operational Cadence
 
 - Daily: evidence completeness scan
