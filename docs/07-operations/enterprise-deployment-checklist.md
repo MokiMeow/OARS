@@ -6,6 +6,9 @@ This checklist covers the remaining work needed to deploy OARS as a multi-instan
 
 1. Production persistence (PC-010)
 - Implemented reference: `OARS_STORE=postgres` normalized store with schema migrations (see `docker-compose.postgres.yml` and `tests/postgres-api.test.ts`).
+- Concurrent startup against one database serializes schema migration. Once
+  initialized, both PostgreSQL pools warn when an idle connection is lost.
+  A later request can reconnect when the database is available again.
 - For production: use managed Postgres, enforce backups, and set `OARS_DATA_ENCRYPTION_KEY`.
 
 2. Real mTLS enforcement (PC-011)

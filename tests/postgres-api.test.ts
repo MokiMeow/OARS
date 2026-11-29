@@ -49,12 +49,19 @@ describePostgres("OARS API (Postgres store)", () => {
   it("executes action flow and verifies receipts end-to-end", async ({ onTestFinished }) => {
     const postgres = await startPostgresFixture();
     onTestFinished(postgres.stop);
-    const { app, baseDir } = createTestServer({
+    const options: PlatformContextOptions = {
       storeMode: "postgres",
       postgresUrl: postgres.url
-    });
+    };
+    const { app, baseDir } = createTestServer(options);
+    const replica = createTestServer(options);
 
     try {
+      const startup = await Promise.all([app, replica.app].map((server) => server.inject({
+        method: "GET", url: "/v1/policies?tenantId=tenant_alpha", headers: adminAuthHeader
+      })));
+      expect(startup.map((response) => response.statusCode)).toEqual([200, 200]);
+
       const requestPolicy = (method: "GET" | "POST", url: string, payload?: { tenantId: string; version: string; rules: unknown[] }) =>
         app.inject({ method, url, headers: adminAuthHeader, ...(payload ? { payload } : {}) });
       const versions = [];
@@ -160,9 +167,9 @@ describePostgres("OARS API (Postgres store)", () => {
       expect(replayBody.actionId).toBe(actionBody.actionId);
     } finally {
       try {
-        await app.close();
+        await Promise.all([app.close(), replica.app.close()]);
       } finally {
-        cleanup([baseDir]);
+        cleanup([baseDir, replica.baseDir]);
       }
     }
   }, 120_000);

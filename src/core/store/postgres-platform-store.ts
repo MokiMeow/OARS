@@ -440,6 +440,9 @@ export class PostgresPlatformStore implements PlatformStore {
 
   constructor(connectionString: string, dataProtectionService?: DataProtectionService) {
     this.pool = new Pool({ connectionString });
+    this.pool.on("error", () => {
+      console.warn("PostgreSQL platform store lost an idle connection.");
+    });
     this.dataProtectionService = dataProtectionService ?? new DataProtectionService();
     this.ready = this.init();
   }
@@ -450,21 +453,19 @@ export class PostgresPlatformStore implements PlatformStore {
   }
 
   private async init(): Promise<void> {
-    await this.pool.query(
-      "CREATE TABLE IF NOT EXISTS oars_schema_migrations (id TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW());"
-    );
-
-    const appliedRows = await this.pool.query<{ id: string }>("SELECT id FROM oars_schema_migrations");
-    const applied = new Set(appliedRows.rows.map((row) => row.id));
-    const pending = MIGRATIONS.filter((migration) => !applied.has(migration.id));
-    if (pending.length === 0) {
-      return;
-    }
-
     const client = await this.pool.connect();
     try {
-      await client.query("BEGIN");
-      for (const migration of pending) {
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      // Bootstrap and the pending migration decision both belong under this
+      // database-scoped lock, including for the first API and worker startup.
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["oars.schema.migrations"]);
+      await client.query(
+        "CREATE TABLE IF NOT EXISTS oars_schema_migrations (id TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW());"
+      );
+      const appliedRows = await client.query<{ id: string }>("SELECT id FROM oars_schema_migrations");
+      const applied = new Set(appliedRows.rows.map((row) => row.id));
+      for (const migration of MIGRATIONS) {
+        if (applied.has(migration.id)) continue;
         for (const statement of migration.statements) {
           await client.query(statement);
         }
@@ -474,7 +475,7 @@ export class PostgresPlatformStore implements PlatformStore {
       }
       await client.query("COMMIT");
     } catch (error) {
-      await client.query("ROLLBACK");
+      await client.query("ROLLBACK").catch(() => undefined);
       throw error;
     } finally {
       client.release();

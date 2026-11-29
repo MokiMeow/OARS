@@ -238,6 +238,9 @@ export class PostgresExecutionBackplane implements ExecutionBackplane {
     options?: { lockTimeoutSeconds?: number | undefined; maxAttempts?: number | undefined }
   ) {
     this.pool = new Pool({ connectionString });
+    this.pool.on("error", () => {
+      console.warn("PostgreSQL execution backplane lost an idle connection.");
+    });
     this.lockTimeoutSeconds = options?.lockTimeoutSeconds ?? 60;
     this.maxAttempts = options?.maxAttempts ?? 1;
   }

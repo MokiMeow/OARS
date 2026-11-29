@@ -1,7 +1,8 @@
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { expect, it } from "vitest";
+import { Client } from "pg";
+import { expect, it, vi } from "vitest";
 import { describePostgres, startPostgresFixture } from "./postgres-fixture.js";
 import { buildServer } from "../src/api/server.js";
 import { createPlatformContext } from "../src/core/services/platform-context.js";
@@ -118,6 +119,31 @@ describePostgres("OARS API (Postgres store + backplane queue)", () => {
       expect(actionRead.statusCode).toBe(200);
       const actionReadBody = actionRead.json() as { action: { state: string } };
       expect(actionReadBody.action.state).toBe("executed");
+
+      // Terminate only idle connections in this test's disposable database.
+      // Both pools should discard the disconnected client and lazily reconnect.
+      const control = new Client({ connectionString: postgres.url });
+      const disconnects = vi.spyOn(console, "warn");
+      try {
+        await control.connect();
+        const stopped = await control.query<{ stopped: boolean }>(
+          `SELECT pg_terminate_backend(pid, 3000) AS stopped FROM pg_stat_activity
+           WHERE datname = current_database() AND state = 'idle' AND pid <> pg_backend_pid()`
+        );
+        expect(stopped.rows.length).toBeGreaterThanOrEqual(2);
+        expect(stopped.rows.every(({ stopped }) => stopped)).toBe(true);
+        await vi.waitFor(() => {
+          expect(disconnects).toHaveBeenCalledWith("PostgreSQL platform store lost an idle connection.");
+          expect(disconnects).toHaveBeenCalledWith("PostgreSQL execution backplane lost an idle connection.");
+        });
+        expect((await app.inject({
+          method: "GET", url: `/v1/actions/${actionBody.actionId}`, headers: adminAuthHeader
+        })).statusCode).toBe(200);
+        expect(await backplane!.claim("reconnected_worker", 1)).toEqual([]);
+      } finally {
+        disconnects.mockRestore();
+        await control.end();
+      }
     } finally {
       try {
         await app.close();
