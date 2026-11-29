@@ -617,15 +617,13 @@ export class PostgresPlatformStore implements PlatformStore {
     return result.rows.map((row) => row.data);
   }
 
-  async savePolicy(policy: PolicyDocument): Promise<void> {
+  async insertPolicyDraft(policy: PolicyDocument & { status: "draft" }): Promise<void> {
     await this.ensureReady();
     const updatedAt = safeDate(policy.updatedAt, new Date());
     await this.pool.query(
       `INSERT INTO oars_policies (id, tenant_id, status, updated_at, data)
-       VALUES ($1,$2,$3,$4,$5::jsonb)
-       ON CONFLICT (id)
-       DO UPDATE SET tenant_id=EXCLUDED.tenant_id, status=EXCLUDED.status, updated_at=EXCLUDED.updated_at, data=EXCLUDED.data`,
-      [policy.id, policy.tenantId, policy.status, updatedAt, JSON.stringify(policy)]
+       VALUES ($1,$2,'draft',$3,$4::jsonb)`,
+      [policy.id, policy.tenantId, updatedAt, JSON.stringify({ ...policy, status: "draft" })]
     );
   }
 
@@ -643,10 +641,48 @@ export class PostgresPlatformStore implements PlatformStore {
     return result.rows.map((row) => row.data);
   }
 
+  async activatePolicy(policyId: string, tenantId: string, updatedAt: string, requireChange: boolean): Promise<{ policy: PolicyDocument; previousPublishedPolicyId: string | null }> {
+    await this.ensureReady();
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      // Lock the tenant even when it has no active policy to lock.
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('oars.policy.activation'), hashtext($1))", [tenantId]);
+      const { rows } = await client.query<PgJsonRow<PolicyDocument>>(
+        "SELECT data FROM oars_policies WHERE tenant_id=$1 AND (id=$2 OR status='published') ORDER BY updated_at DESC, id",
+        [tenantId, policyId]
+      );
+      const target = rows.find(({ data }) => data.id === policyId)?.data;
+      if (!target) throw new Error(`Policy not found: ${policyId}`);
+      const active = rows.find(({ data }) => data.status === "published")?.data;
+      if (requireChange && active?.id === policyId) throw new Error(`Policy is already published: ${policyId}`);
+
+      await client.query(
+        `UPDATE oars_policies
+         SET status='draft', updated_at=$3::text::timestamptz,
+             data=data || jsonb_build_object('status', 'draft', 'updatedAt', $3::text)
+         WHERE tenant_id=$1 AND id<>$2 AND status='published'`,
+        [tenantId, policyId, updatedAt]
+      );
+      const policy: PolicyDocument = { ...target, status: "published", updatedAt };
+      await client.query(
+        "UPDATE oars_policies SET status='published', updated_at=$3, data=$4::jsonb WHERE tenant_id=$1 AND id=$2",
+        [tenantId, policyId, updatedAt, JSON.stringify(policy)]
+      );
+      await client.query("COMMIT");
+      return { policy, previousPublishedPolicyId: active?.id ?? null };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async getPublishedPolicy(tenantId: string): Promise<PolicyDocument | undefined> {
     await this.ensureReady();
     const result = await this.pool.query<PgJsonRow<PolicyDocument>>(
-      "SELECT data FROM oars_policies WHERE tenant_id=$1 AND status='published' ORDER BY updated_at DESC LIMIT 1",
+      "SELECT data FROM oars_policies WHERE tenant_id=$1 AND status='published' ORDER BY updated_at DESC, id LIMIT 1",
       [tenantId]
     );
     return result.rows[0]?.data;

@@ -180,6 +180,12 @@ Notes:
 - `POST /v1/policies/{policyId}/publish`
 - `POST /v1/policies/{policyId}/rollback`
 
+Publishing and rollback activate one policy version per tenant. PostgreSQL
+instances serialize activation for the same tenant and commit both status
+changes together. The single-process file store replaces its state file in
+one operation. Rollback returns the policy that was active immediately before
+the switch in `previousPublishedPolicyId`.
+
 Policy rule matching supports:
 
 - `toolIds`, `operations`, `targetContains`

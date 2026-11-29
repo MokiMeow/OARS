@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type {
   AlertRecord,
@@ -111,7 +112,8 @@ export interface PlatformStore {
   listReceiptsByAction(actionId: string): Promise<ActionReceipt[]>;
   listReceiptsByTenant(tenantId: string, limit?: number): Promise<ActionReceipt[]>;
 
-  savePolicy(policy: PolicyDocument): Promise<void>;
+  insertPolicyDraft(policy: PolicyDocument & { status: "draft" }): Promise<void>;
+  activatePolicy(policyId: string, tenantId: string, updatedAt: string, requireChange: boolean): Promise<{ policy: PolicyDocument; previousPublishedPolicyId: string | null }>;
   getPolicy(policyId: string): Promise<PolicyDocument | undefined>;
   listPoliciesByTenant(tenantId: string): Promise<PolicyDocument[]>;
   getPublishedPolicy(tenantId: string): Promise<PolicyDocument | undefined>;
@@ -268,7 +270,7 @@ export class FilePlatformStore implements PlatformStore {
     };
   }
 
-  private persist(): void {
+  private persist(atomic = false): void {
     const folder = dirname(this.filePath);
     if (!existsSync(folder)) {
       mkdirSync(folder, { recursive: true });
@@ -292,7 +294,18 @@ export class FilePlatformStore implements PlatformStore {
         payload: this.dataProtectionService.protect(node.payload) as Record<string, unknown>
       }))
     };
-    writeFileSync(this.filePath, JSON.stringify(protectedState, null, 2), "utf8");
+    const contents = JSON.stringify(protectedState, null, 2);
+    if (!atomic) {
+      writeFileSync(this.filePath, contents, "utf8");
+      return;
+    }
+    const temporaryPath = `${this.filePath}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporaryPath, contents, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      renameSync(temporaryPath, this.filePath);
+    } finally {
+      rmSync(temporaryPath, { force: true });
+    }
   }
 
   async getAction(actionId: string): Promise<ActionRecord | undefined> {
@@ -380,18 +393,40 @@ export class FilePlatformStore implements PlatformStore {
       .slice(0, safeLimit);
   }
 
-  async savePolicy(policy: PolicyDocument): Promise<void> {
-    const index = this.state.policies.findIndex((entry) => entry.id === policy.id);
-    if (index >= 0) {
-      this.state.policies[index] = policy;
-    } else {
-      this.state.policies.push(policy);
+  async insertPolicyDraft(policy: PolicyDocument & { status: "draft" }): Promise<void> {
+    if (this.state.policies.some((entry) => entry.id === policy.id)) {
+      throw new Error(`Policy already exists: ${policy.id}`);
     }
+    this.state.policies.push({ ...policy, status: "draft" });
     this.persist();
   }
 
   async getPolicy(policyId: string): Promise<PolicyDocument | undefined> {
     return this.state.policies.find((policy) => policy.id === policyId);
+  }
+
+  async activatePolicy(policyId: string, tenantId: string, updatedAt: string, requireChange: boolean): Promise<{ policy: PolicyDocument; previousPublishedPolicyId: string | null }> {
+    const previous = this.state.policies;
+    const target = previous.find((policy) => policy.id === policyId && policy.tenantId === tenantId);
+    if (!target) throw new Error(`Policy not found: ${policyId}`);
+    const active = previous.find((policy) => policy.tenantId === tenantId && policy.status === "published");
+    if (requireChange && active?.id === policyId) throw new Error(`Policy is already published: ${policyId}`);
+
+    const policy: PolicyDocument = { ...target, status: "published", updatedAt };
+    this.state.policies = previous.map((candidate) => {
+      if (candidate.id === policyId) return policy;
+      if (candidate.tenantId === tenantId && candidate.status === "published") {
+        return { ...candidate, status: "draft", updatedAt };
+      }
+      return candidate;
+    });
+    try {
+      this.persist(true);
+    } catch (error) {
+      this.state.policies = previous;
+      throw error;
+    }
+    return { policy, previousPublishedPolicyId: active?.id ?? null };
   }
 
   async listPoliciesByTenant(tenantId: string): Promise<PolicyDocument[]> {

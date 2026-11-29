@@ -69,6 +69,34 @@ describeDocker("OARS API (Postgres store)", () => {
       });
 
     try {
+      const requestPolicy = (method: "GET" | "POST", url: string, payload?: { tenantId: string; version: string; rules: unknown[] }) =>
+        app.inject({ method, url, headers: adminAuthHeader, ...(payload ? { payload } : {}) });
+      const versions = [];
+      for (const version of ["v1", "v2", "v3"]) {
+        const created = await requestPolicy("POST", "/v1/policies", {
+          tenantId: "tenant_alpha",
+          version,
+          rules: [{ id: "approve-high", description: "Require approval for high risk", priority: 1, match: { riskTiers: ["high"] }, decision: "approve" }]
+        });
+        expect(created.statusCode).toBe(201);
+        versions.push(created.json<{ id: string }>().id);
+      }
+      const [first, second, third] = versions;
+      const published = await requestPolicy("POST", `/v1/policies/${first}/publish`);
+      expect(published.statusCode).toBe(200);
+      const rollbacks = await Promise.all([second, third].map(async (id) => {
+        const reply = await requestPolicy("POST", `/v1/policies/${id}/rollback`);
+        expect(reply.statusCode).toBe(200);
+        return reply.json<{ policy: { id: string }; previousPublishedPolicyId: string }>();
+      }));
+      const policies = await requestPolicy("GET", "/v1/policies?tenantId=tenant_alpha");
+      const active = policies.json<{ items: Array<{ id: string; status: string }> }>().items.filter((policy) => policy.status === "published");
+      expect(active).toHaveLength(1);
+      const final = rollbacks.find((rollback) => rollback.policy.id === active[0]?.id);
+      const preceding = rollbacks.find((rollback) => rollback !== final);
+      expect(final?.previousPublishedPolicyId).toBe(preceding?.policy.id);
+      expect(preceding?.previousPublishedPolicyId).toBe(first);
+
       const actionResponse = await app.inject({
         method: "POST",
         url: "/v1/actions",

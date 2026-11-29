@@ -276,6 +276,27 @@ describe("PolicyService", () => {
       expect(result.previousPublishedPolicyId).toBe(p2.id);
     });
 
+    it("serializes concurrent rollbacks and keeps other tenants active", async () => {
+      const ctx = makeContext();
+      const service = ctx.policyService;
+      const [first, second, third, other] = await Promise.all([
+        service.createPolicy("tenant_alpha", "v1", []),
+        service.createPolicy("tenant_alpha", "v2", []),
+        service.createPolicy("tenant_alpha", "v3", []),
+        service.createPolicy("tenant_other", "v1", [])
+      ]);
+      await service.publishPolicy(first.id);
+      await service.publishPolicy(other.id);
+      const results = await Promise.all([service.rollbackPolicy(second.id), service.rollbackPolicy(third.id)]);
+      const active = (await service.listPolicies("tenant_alpha")).filter((policy) => policy.status === "published");
+      expect(active).toHaveLength(1);
+      const final = results.find((result) => result.policy.id === active[0]?.id);
+      const preceding = results.find((result) => result !== final);
+      expect(final?.previousPublishedPolicyId).toBe(preceding?.policy.id);
+      expect(preceding?.previousPublishedPolicyId).toBe(first.id);
+      expect((await ctx.store.getPublishedPolicy("tenant_other"))?.id).toBe(other.id);
+    });
+
     it("lists policies for a tenant", async () => {
       const ctx = makeContext();
       await ctx.policyService.createPolicy("tenant_alpha", "v1", []);
