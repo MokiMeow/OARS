@@ -37,6 +37,16 @@ Only a matching copy replaces its destination. Publication is atomic per
 file. An interruption between files can still leave a mixed inventory, so
 retain the pre-restore snapshot and pause application writes during recovery.
 
+### Measure backup and restore memory
+
+Run `npm run build` and then `node scripts/backup-memory.mjs` in a fresh
+process for each sample. The script creates a 64 MiB + 17 byte fixture,
+backs it up, changes it, restores without a pre-restore snapshot and records
+peak process memory in KiB. It checks the restored file against a known
+SHA-256 digest before reporting and removes the temporary directory.
+Allow space for the fixture and its backup. Compare medians on the same
+machine and Node version. Filesystem caching and Node overhead vary by host.
+
 ### PostgreSQL rehearsal
 
 Select a disposable source and a new empty rehearsal database through your
