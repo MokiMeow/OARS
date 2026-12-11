@@ -1,8 +1,14 @@
+import { createHash } from "node:crypto";
 import {
+  closeSync,
   copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
+  openSync,
+  readSync,
+  renameSync,
   readFileSync,
   readdirSync,
   rmSync,
@@ -97,12 +103,26 @@ class BackupUnavailableError extends Error {
   readonly statusCode = 409;
 }
 
-function checksumForFile(filePath: string): { sha256: string; sizeBytes: number } {
-  const raw = readFileSync(filePath);
-  return {
-    sha256: sha256Hex(raw),
-    sizeBytes: raw.length
-  };
+// Hash exactly the bytes written to the temporary destination. The caller
+// only publishes that file after both size and digest checks succeed.
+function checksumForFile(filePath: string, outputFd?: number): { sha256: string; sizeBytes: number } {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(128 * 1024);
+  let sizeBytes = 0;
+  const fd = openSync(filePath, "r");
+  try {
+    for (;;) {
+      const count = readSync(fd, buffer, 0, buffer.length, null);
+      if (count === 0) break;
+      const chunk = buffer.subarray(0, count);
+      hash.update(chunk);
+      if (outputFd !== undefined) writeFileSync(outputFd, chunk);
+      sizeBytes += count;
+    }
+    return { sha256: hash.digest("hex"), sizeBytes };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function resolveRestoreArtifact(backupPath: string, file: BackupManifestFile): string {
@@ -119,12 +139,11 @@ function resolveRestoreArtifact(backupPath: string, file: BackupManifestFile): s
   return artifactPath;
 }
 
-function readVerifiedArtifact(artifactPath: string, file: BackupManifestFile): Buffer {
-  const bytes = readFileSync(artifactPath);
-  if (bytes.length !== file.sizeBytes || sha256Hex(bytes) !== file.sha256) {
+function verifyArtifact(artifactPath: string, file: BackupManifestFile, outputFd?: number): void {
+  const { sizeBytes, sha256 } = checksumForFile(artifactPath, outputFd);
+  if (sizeBytes !== file.sizeBytes || sha256 !== file.sha256) {
     throw new Error(`Backup artifact checksum mismatch for file ${file.id}.`);
   }
-  return bytes;
 }
 
 function normalizeBackupManifest(manifest: BackupManifest): BackupManifest {
@@ -210,8 +229,24 @@ export class BackupRecoveryService {
     this.requireFileStorage();
     const backupId = createId("bkp");
     const backupPath = this.resolveBackupPath(backupId);
-    ensureDirectory(backupPath);
+    ensureDirectory(this.backupRootPath);
+    // A dotted staging name cannot be addressed as a catalog backup ID.
+    const staging = mkdtempSync(join(dirname(backupPath), ".pending-"));
+    try {
+      const manifest = this.stageBackup(staging, backupId, createdBy, reason);
+      renameSync(staging, backupPath);
+      return {
+        ...manifest,
+        backupPath,
+        missingRequiredFileIds: manifest.files.filter((file) => file.required && !file.exists).map((file) => file.id)
+      };
+    } catch (error) {
+      rmSync(staging, { recursive: true, force: true });
+      throw error;
+    }
+  }
 
+  private stageBackup(backupPath: string, backupId: string, createdBy: string, reason?: string): BackupManifest {
     const files: BackupManifestFile[] = [];
     for (const file of this.managedFiles) {
       if (statSync(file.path, { throwIfNoEntry: false }) === undefined) {
@@ -254,12 +289,7 @@ export class BackupRecoveryService {
       manifestHash: ""
     });
     this.persistManifest(backupPath, manifest);
-
-    return {
-      ...manifest,
-      backupPath,
-      missingRequiredFileIds: files.filter((file) => file.required && !file.exists).map((file) => file.id)
-    };
+    return manifest;
   }
 
   listBackups(limit = 25): BackupManifest[] {
@@ -298,7 +328,7 @@ export class BackupRecoveryService {
       }
       seen.add(file.id);
       const artifactPath = file.exists ? resolveRestoreArtifact(backupPath, file) : null;
-      if (artifactPath !== null) readVerifiedArtifact(artifactPath, file);
+      if (artifactPath !== null) verifyArtifact(artifactPath, file);
       if (configured.restoreExact && artifactPath === null && !pruneMissingFiles &&
           lstatSync(configured.path, { throwIfNoEntry: false }) !== undefined) {
         throw new BackupUnavailableError(`The backup records an empty ${file.id}. Set pruneMissingFiles to remove the existing file.`);
@@ -325,7 +355,7 @@ export class BackupRecoveryService {
       }
       ensureDirectory(dirname(destination));
       writeFileAtomically(destination, (fd) => {
-        writeFileSync(fd, readVerifiedArtifact(resolveRestoreArtifact(backupPath, file), file));
+        verifyArtifact(resolveRestoreArtifact(backupPath, file), file, fd);
       });
       restoredFileIds.push(file.id);
     }

@@ -1,6 +1,6 @@
 import { describe, expect, it, afterEach, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createId } from "../src/lib/id.js";
@@ -144,6 +144,75 @@ describe("BackupRecoveryService", () => {
     const catalog = ctx.backupRecoveryService.listBackups(10);
     expect(catalog.length).toBe(1);
     expect(catalog[0]?.backupId).toBe(backup.backupId);
+  });
+
+  it.each([0, 131072, 262161])("round-trips %i bytes across checksum boundaries", (size) => {
+    ensureDir(testDataDir);
+    const path = join(testDataDir, "record.bin");
+    const bytes = Buffer.alloc(size, 0xa5);
+    if (size) bytes[size - 1] = 0xff;
+    writeFileSync(path, bytes);
+    const recovery = new BackupRecoveryService({
+      backupRootPath: join(testDataDir, "backups"), managedFiles: [{ id: "record", path }]
+    });
+    const backup = recovery.createBackup("operator");
+    expect(backup.files[0]?.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+    writeFileSync(path, "current");
+    recovery.restoreBackup(backup.backupId, "operator", undefined, { createPreRestoreSnapshot: false });
+    expect(readFileSync(path).equals(bytes)).toBe(true);
+  });
+
+  it("leaves the previous archive intact and no partial files when a later copy fails", () => {
+    ensureDir(testDataDir);
+    const backupRootPath = join(testDataDir, "backups");
+    const path = join(testDataDir, "record.bin");
+    writeFileSync(path, "first");
+    const second = join(testDataDir, "other");
+    const recovery = new BackupRecoveryService({
+      backupRootPath, managedFiles: [{ id: "record", path }, { id: "other", path: second }]
+    });
+    const backup = recovery.createBackup("operator");
+    mkdirSync(second);
+    expect(() => recovery.createBackup("operator")).toThrow();
+    expect(readdirSync(backupRootPath)).toEqual([backup.backupId]);
+    expect(recovery.listBackups()[0]?.manifestHash).toBe(backup.manifestHash);
+  });
+
+  it("rejects a changed final chunk before creating a snapshot or replacing active data", () => {
+    ensureDir(testDataDir);
+    const path = join(testDataDir, "record.bin");
+    const bytes = Buffer.alloc(262161);
+    writeFileSync(path, bytes);
+    const recovery = new BackupRecoveryService({
+      backupRootPath: join(testDataDir, "backups"), managedFiles: [{ id: "record", path }]
+    });
+    const backup = recovery.createBackup("operator");
+    bytes[bytes.length - 1] = 1;
+    writeFileSync(join(backup.backupPath, backup.files[0]!.relativePath!), bytes);
+    writeFileSync(path, "current");
+    expect(() => recovery.restoreBackup(backup.backupId, "operator")).toThrow("checksum mismatch");
+    expect(readFileSync(path, "utf8")).toBe("current");
+    expect(recovery.listBackups()).toHaveLength(1);
+  });
+
+  it("discards staged bytes when the artifact changes after preflight", () => {
+    ensureDir(testDataDir);
+    const path = join(testDataDir, "record.bin");
+    writeFileSync(path, Buffer.alloc(131073));
+    const recovery = new BackupRecoveryService({
+      backupRootPath: join(testDataDir, "backups"), managedFiles: [{ id: "record", path }]
+    });
+    const backup = recovery.createBackup("operator");
+    writeFileSync(path, "current");
+    const snapshot = recovery.createBackup.bind(recovery);
+    vi.spyOn(recovery, "createBackup").mockImplementationOnce((actor, reason) => {
+      const result = snapshot(actor, reason);
+      writeFileSync(join(backup.backupPath, backup.files[0]!.relativePath!), "truncated");
+      return result;
+    });
+    expect(() => recovery.restoreBackup(backup.backupId, "operator")).toThrow("checksum mismatch");
+    expect(readFileSync(path, "utf8")).toBe("current");
+    expect(readdirSync(testDataDir).sort()).toEqual(["backups", "record.bin"]);
   });
 
   it("restores exact artifact bytes to the current configured paths", () => {

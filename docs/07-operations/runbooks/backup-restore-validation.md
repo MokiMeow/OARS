@@ -23,6 +23,20 @@ npm test -- tests/backup-ledger.test.ts --maxWorkers=1
 
 [PostgreSQL backup and restore](https://www.postgresql.org/docs/17/backup.html)
 
+### File backup publication and memory
+
+OARS stages each backup under a temporary directory inside the backup root.
+The catalog sees it only after the artifacts and manifest have been written
+and the directory has been renamed. A failed copy removes the staging
+directory. An interrupted process can leave a hidden `.pending-*` directory.
+Check that no backup is running before cleaning up an abandoned directory.
+
+Checksum and restore passes read 128 KiB at a time. Restore checks the entire
+inventory first, then checks each file again while writing a temporary copy.
+Only a matching copy replaces its destination. Publication is atomic per
+file. An interruption between files can still leave a mixed inventory, so
+retain the pre-restore snapshot and pause application writes during recovery.
+
 ### PostgreSQL rehearsal
 
 Select a disposable source and a new empty rehearsal database through your
