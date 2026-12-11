@@ -299,3 +299,11 @@ curl -X POST http://localhost:8080/v1/receipts/verify \
 ## License
 
 Apache-2.0 (see `LICENSE`).
+
+### Cancel SDK requests
+
+Pass an AbortSignal as the second argument to any SDK method. For example,
+`client.listReceipts({ tenantId }, { signal: controller.signal })` stops when
+you call `controller.abort()`, including during a retry delay. Cancellation
+rejects with the signal's reason and prevents further attempts. A server may
+already have accepted a submitted action. Keep its idempotency key for retries.

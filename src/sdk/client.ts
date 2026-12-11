@@ -10,8 +10,23 @@ export interface OarsClientOptions {
   maxRetries?: number | undefined;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export interface RequestOptions {
+  signal?: AbortSignal | undefined;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    }, ms);
+    function cancel() {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    }
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
 }
 
 const MAX_RETRY_DELAY_MS = 30_000;
@@ -84,30 +99,34 @@ export class OarsClient {
     this.maxRetries = options.maxRetries ?? 2;
   }
 
-  async submitAction(input: ActionSubmission, options?: { idempotencyKey?: string | undefined }): Promise<ActionResponse> {
+  async submitAction(input: ActionSubmission, options?: RequestOptions & { idempotencyKey?: string | undefined }): Promise<ActionResponse> {
     return this.requestJson("POST", "/v1/actions", {
       body: input,
       idempotencyKey: options?.idempotencyKey,
+      signal: options?.signal,
       retryMode: options?.idempotencyKey ? "safe" : "none"
     });
   }
 
-  async getAction(actionId: string): Promise<{ action: Record<string, unknown>; receipts: Array<Record<string, unknown>> }> {
+  async getAction(actionId: string, options?: RequestOptions): Promise<{ action: Record<string, unknown>; receipts: Array<Record<string, unknown>> }> {
     return this.requestJson("GET", `/v1/actions/${encodeURIComponent(actionId)}`, {
+      signal: options?.signal,
       retryMode: "safe"
     });
   }
 
-  async listReceipts(query: ReceiptQuery): Promise<ReceiptListResponse> {
+  async listReceipts(query: ReceiptQuery, options?: RequestOptions): Promise<ReceiptListResponse> {
     return this.requestJson("GET", "/v1/receipts", {
       query: query as unknown as Record<string, unknown>,
+      signal: options?.signal,
       retryMode: "safe"
     });
   }
 
-  async verifyReceipt(input: VerifyReceiptInput): Promise<ReceiptVerificationResult> {
+  async verifyReceipt(input: VerifyReceiptInput, options?: RequestOptions): Promise<ReceiptVerificationResult> {
     return this.requestJson("POST", "/v1/receipts/verify", {
       body: input as unknown as Record<string, unknown>,
+      signal: options?.signal,
       retryMode: "safe"
     });
   }
@@ -115,13 +134,15 @@ export class OarsClient {
   private async requestJson<T>(
     method: string,
     path: string,
-    options?: {
+    options?: RequestOptions & {
       query?: Record<string, unknown> | undefined;
       body?: unknown;
       idempotencyKey?: string | undefined;
       retryMode?: "safe" | "none" | undefined;
     }
   ): Promise<T> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
     const url = toUrl(this.baseUrl, path, options?.query);
     const headers: Record<string, string> = {
       authorization: `Bearer ${this.token}`,
@@ -142,6 +163,7 @@ export class OarsClient {
     let lastError: unknown;
 
     while (attempt < maxAttempts) {
+      signal?.throwIfAborted();
       attempt += 1;
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -151,7 +173,7 @@ export class OarsClient {
           method,
           headers,
           ...(body !== undefined ? { body } : {}),
-          signal: controller.signal
+          signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
         });
 
         if (response.ok) {
@@ -186,6 +208,7 @@ export class OarsClient {
           });
         }
       } catch (error) {
+        signal?.throwIfAborted();
         if (error instanceof OarsHttpError) {
           throw error;
         }
@@ -201,7 +224,7 @@ export class OarsClient {
       }
 
       if (retryDelayMs !== null) {
-        await sleep(retryDelayMs);
+        await sleep(retryDelayMs, signal);
         continue;
       }
     }

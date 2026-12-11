@@ -373,3 +373,43 @@ describe("OARS SDK", () => {
     expect(fetchFn).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("caller cancellation", () => {
+  it("does no work for an already cancelled request", async () => {
+    const fetchFn = vi.fn();
+    const client = new OarsClient({ baseUrl: "https://example.test", token: "fixture", fetchFn });
+    const reason = new Error("screen closed");
+    await expect(client.getAction("a", { signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("interrupts Retry-After and clears its timer", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchFn = vi.fn(async () => new Response("{}", { status: 429, headers: { "retry-after": "30" } }));
+      const client = new OarsClient({ baseUrl: "https://example.test", token: "fixture", fetchFn });
+      const controller = new AbortController();
+      const pending = client.listReceipts({ tenantId: "a" }, { signal: controller.signal });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(vi.getTimerCount()).toBe(1);
+      controller.abort();
+      await expect(pending).rejects.toBe(controller.signal.reason);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not retry a cancelled fetch", async () => {
+    const fetchFn = vi.fn((_url: unknown, init?: RequestInit) => new Promise<Response>((_, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("transport closed")));
+    }));
+    const client = new OarsClient({ baseUrl: "https://example.test", token: "fixture", fetchFn });
+    const controller = new AbortController();
+    const pending = client.verifyReceipt({ receiptId: "a" }, { signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toBe(controller.signal.reason);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+});

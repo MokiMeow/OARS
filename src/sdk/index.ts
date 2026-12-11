@@ -1,3 +1,4 @@
+export type { RequestOptions } from "./client.js";
 export { OarsHttpError } from "./errors.js";
 export { OarsClient } from "./client.js";
 export type {
