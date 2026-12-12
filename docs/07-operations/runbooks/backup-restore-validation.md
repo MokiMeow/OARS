@@ -33,9 +33,19 @@ Check that no backup is running before cleaning up an abandoned directory.
 
 Checksum and restore passes read 128 KiB at a time. Restore checks the entire
 inventory first, then checks each file again while writing a temporary copy.
-Only a matching copy replaces its destination. Publication is atomic per
-file. An interruption between files can still leave a mixed inventory, so
-retain the pre-restore snapshot and pause application writes during recovery.
+Every replacement is written and synced beside its destination before the
+first rename. If the last file changes after preflight or staging runs out
+of disk space, existing files and pending deletions stay untouched. OARS
+attempts to remove all staged files and reports cleanup failures. A snapshot
+created before the failure remains available. New parent directories may remain.
+
+Budget disk space for the complete set of replacement files on each target
+volume, plus the pre-restore snapshot. Use distinct file paths. Duplicate
+or nested destination paths are rejected during planning. Stop writers and
+retain the snapshot through verification. Each rename is atomic individually.
+A failed rename, a failed deletion or an interruption during publication can
+leave a mixed inventory. In that case, keep writers paused and recover from
+the snapshot before resuming service.
 
 ### Measure backup and restore memory
 

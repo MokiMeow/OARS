@@ -215,6 +215,73 @@ describe("BackupRecoveryService", () => {
     expect(readdirSync(testDataDir).sort()).toEqual(["backups", "record.bin"]);
   });
 
+  it("keeps all live files and pending prunes when the last artifact changes after preflight", () => {
+    ensureDir(testDataDir);
+    const managedFiles = ["first", "optional", "last"].map((id) => ({
+      id, path: join(testDataDir, id + ".bin")
+    }));
+    const recovery = new BackupRecoveryService({
+      backupRootPath: join(testDataDir, "backups"), managedFiles
+    });
+    writeFileSync(managedFiles[0]!.path, "saved first");
+    writeFileSync(managedFiles[2]!.path, Buffer.alloc(131073, 7));
+    const archive = recovery.createBackup("operator");
+    for (const { id, path } of managedFiles) writeFileSync(path, "live " + id);
+    const last = join(archive.backupPath, archive.files[2]!.relativePath!);
+    const snapshot = recovery.createBackup.bind(recovery);
+    vi.spyOn(recovery, "createBackup").mockImplementationOnce((actor, reason) => {
+      const result = snapshot(actor, reason);
+      const changed = readFileSync(last);
+      changed[changed.length - 1] = 8;
+      writeFileSync(last, changed);
+      return result;
+    });
+    const restore = () => recovery.restoreBackup(archive.backupId, "operator", undefined, { pruneMissingFiles: true });
+    expect(restore).toThrow("checksum mismatch for file last");
+    for (const { id, path } of managedFiles) expect(readFileSync(path, "utf8")).toBe("live " + id);
+    expect(readdirSync(testDataDir).sort()).toEqual(["backups", "first.bin", "last.bin", "optional.bin"]);
+    expect(recovery.listBackups()).toHaveLength(2);
+
+    writeFileSync(last, Buffer.alloc(131073, 7));
+    const result = restore();
+    expect(result.restoredFileIds).toEqual(["first", "last"]);
+    expect(result.deletedMissingFileIds).toEqual(["optional"]);
+    expect(readFileSync(managedFiles[0]!.path, "utf8")).toBe("saved first");
+    expect(readFileSync(managedFiles[2]!.path)).toEqual(Buffer.alloc(131073, 7));
+    expect(existsSync(managedFiles[1]!.path)).toBe(false);
+  });
+
+  it("leaves the first destination intact when staging a later file is impossible", () => {
+    ensureDir(testDataDir);
+    const first = join(testDataDir, "first.txt");
+    const last = join(testDataDir, "last.txt");
+    const backupRootPath = join(testDataDir, "backups");
+    const managedFiles = [{ id: "first", path: first }, { id: "last", path: last }];
+    const recovery = new BackupRecoveryService({ backupRootPath, managedFiles });
+    writeFileSync(first, "saved first");
+    writeFileSync(last, "saved last");
+    const archive = recovery.createBackup("operator");
+    writeFileSync(first, "live");
+    const attempt = (path: string) => new BackupRecoveryService({
+      backupRootPath, managedFiles: [managedFiles[0]!, { id: "last", path }]
+    }).restoreBackup(archive.backupId, "operator", undefined, { createPreRestoreSnapshot: false });
+
+    // A regular file cannot contain the temporary copy.
+    expect(() => attempt(join(last, "child.txt"))).toThrow();
+    expect(readFileSync(first, "utf8")).toBe("live");
+    expect(readdirSync(testDataDir).sort()).toEqual(["backups", "first.txt", "last.txt"]);
+    expect(() => attempt(first)).toThrow("same restore destination");
+    expect(() => attempt(testDataDir)).toThrow("directory");
+    expect(readFileSync(first, "utf8")).toBe("live");
+    const missing = join(testDataDir, "absent");
+    const nested = new BackupRecoveryService({
+      backupRootPath, managedFiles: [{ id: "first", path: missing }, { id: "last", path: join(missing, "child.txt") }]
+    });
+    expect(() => nested.restoreBackup(archive.backupId, "operator")).toThrow("cannot contain");
+    expect(existsSync(missing)).toBe(false);
+    expect(nested.listBackups()).toHaveLength(1);
+  });
+
   it("restores exact artifact bytes to the current configured paths", () => {
     ensureDir(testDataDir);
     const backupRootPath = join(testDataDir, "backups");

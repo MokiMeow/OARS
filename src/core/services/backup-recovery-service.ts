@@ -16,7 +16,7 @@ import {
   writeFileSync
 } from "node:fs";
 import { dirname, extname, join, resolve, sep } from "node:path";
-import { writeFileAtomically } from "../../lib/atomic-file.js";
+import { writeFilesStaged } from "../../lib/atomic-file.js";
 import { sha256Hex } from "../../lib/hash.js";
 import { createId } from "../../lib/id.js";
 import { nowIso } from "../../lib/time.js";
@@ -321,16 +321,25 @@ export class BackupRecoveryService {
     const pruneMissingFiles = options?.pruneMissingFiles ?? false;
     const configuredFiles = new Map(this.managedFiles.map((file) => [file.id, file]));
     const seen = new Set<string>();
+    const destinations = new Set<string>();
     const restorePlan = manifest.files.map((file) => {
       const configured = configuredFiles.get(file.id);
       if (!configured?.path || seen.has(file.id)) {
         throw new Error(`Backup file ${file.id} does not map to one configured restore destination.`);
       }
       seen.add(file.id);
+      const destination = resolve(configured.path);
+      if (destinations.has(destination)) {
+        throw new BackupUnavailableError("Multiple inventory entries map to the same restore destination.");
+      }
+      destinations.add(destination);
+      const current = lstatSync(destination, { throwIfNoEntry: false });
+      if ((file.exists || pruneMissingFiles) && current?.isDirectory()) {
+        throw new BackupUnavailableError(`Restore destination for ${file.id} is a directory.`);
+      }
       const artifactPath = file.exists ? resolveRestoreArtifact(backupPath, file) : null;
       if (artifactPath !== null) verifyArtifact(artifactPath, file);
-      if (configured.restoreExact && artifactPath === null && !pruneMissingFiles &&
-          lstatSync(configured.path, { throwIfNoEntry: false }) !== undefined) {
+      if (configured.restoreExact && artifactPath === null && !pruneMissingFiles && current !== undefined) {
         throw new BackupUnavailableError(`The backup records an empty ${file.id}. Set pruneMissingFiles to remove the existing file.`);
       }
       return { file, destination: configured.path, artifactPath };
@@ -338,6 +347,14 @@ export class BackupRecoveryService {
     for (const configured of this.managedFiles) {
       if (configured.restoreExact && !seen.has(configured.id)) {
         throw new BackupUnavailableError(`The backup lacks the inventory entry for ${configured.id}.`);
+      }
+    }
+    // Creating a missing parent must never turn another file target into a directory.
+    for (const destination of destinations) {
+      for (let parent = dirname(destination); parent !== dirname(parent); parent = dirname(parent)) {
+        if (destinations.has(parent)) {
+          throw new BackupUnavailableError("A restore destination cannot contain another destination.");
+        }
       }
     }
     const createPreRestoreSnapshot = options?.createPreRestoreSnapshot ?? true;
@@ -348,17 +365,20 @@ export class BackupRecoveryService {
     const restoredFileIds: string[] = [];
     const skippedMissingFileIds: string[] = [];
     const deletedMissingFileIds: string[] = [];
+    const writes = [];
     for (const { file, destination, artifactPath } of restorePlan) {
       if (artifactPath === null) {
         skippedMissingFileIds.push(file.id);
         continue;
       }
       ensureDirectory(dirname(destination));
-      writeFileAtomically(destination, (fd) => {
-        verifyArtifact(resolveRestoreArtifact(backupPath, file), file, fd);
+      writes.push({
+        path: destination,
+        write: (fd: number) => verifyArtifact(resolveRestoreArtifact(backupPath, file), file, fd)
       });
       restoredFileIds.push(file.id);
     }
+    writeFilesStaged(writes);
     if (pruneMissingFiles) {
       for (const { file, destination, artifactPath } of restorePlan) {
         if (artifactPath === null && existsSync(destination)) {

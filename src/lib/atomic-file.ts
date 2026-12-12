@@ -11,28 +11,65 @@ export function writeJsonAtomically(path: string, data: unknown): void {
 }
 
 export function writeFileAtomically(path: string, write: (fd: number) => void): void {
-  const temporaryPath = `${path}.${createId("tmp")}`;
-  const fd = openSync(temporaryPath, "wx", 0o600);
+  writeFilesStaged([{ path, write }]);
+}
+
+interface FileWrite {
+  path: string;
+  write: (fd: number) => void;
+}
+
+/**
+ * Finish and sync every staged copy before replacing the first destination.
+ * Renames are atomic individually. A failure during publication may still
+ * leave earlier files replaced, so callers must retain a recovery snapshot.
+ */
+export function writeFilesStaged(files: readonly FileWrite[]): void {
+  const pending = new Map<string, string>();
   try {
-    try {
-      write(fd);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    for (let delay = 4; ; delay *= 2) {
+    for (const { path, write } of files) {
+      const temporaryPath = `${path}.${createId("tmp")}`;
+      const fd = openSync(temporaryPath, "wx", 0o600);
+      pending.set(temporaryPath, path);
       try {
-        renameSync(temporaryPath, path);
-        return;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (process.platform !== "win32" || delay > 32 ||
-            (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw error;
-        Atomics.wait(waitBuffer, 0, 0, delay);
+        write(fd);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
       }
     }
-  } finally {
-    rmSync(temporaryPath, { force: true });
+
+    for (const [temporaryPath, path] of pending) {
+      publishFile(temporaryPath, path);
+      pending.delete(temporaryPath);
+    }
+  } catch (error) {
+    const failures = [error];
+    for (const temporaryPath of pending.keys()) {
+      try {
+        rmSync(temporaryPath, { force: true });
+      } catch (cleanupError) {
+        failures.push(cleanupError);
+      }
+    }
+    if (failures.length > 1) {
+      throw new AggregateError(failures, "File write failed and some temporary files could not be removed.");
+    }
+    throw error;
+  }
+}
+
+function publishFile(temporaryPath: string, path: string): void {
+  for (let delay = 4; ; delay *= 2) {
+    try {
+      renameSync(temporaryPath, path);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform !== "win32" || delay > 32 ||
+          (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw error;
+      Atomics.wait(waitBuffer, 0, 0, delay);
+    }
   }
 }
 
